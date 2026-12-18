@@ -2,12 +2,12 @@ package store
 
 import (
 	"context"
-	"database/sql"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/sehwan505/purpory/internal/graph"
 	"github.com/sehwan505/purpory/internal/material"
@@ -16,14 +16,44 @@ import (
 	"github.com/sehwan505/purpory/internal/project"
 )
 
+func openConcurrently(t *testing.T, path string) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	const count = 40
+	start := make(chan struct{})
+	results := make(chan error, count)
+	for range count {
+		go func() {
+			<-start
+			database, err := Open(ctx, path)
+			if err == nil {
+				err = database.Close()
+			}
+			results <- err
+		}()
+	}
+	close(start)
+	for range count {
+		if err := <-results; err != nil {
+			t.Error(err)
+		}
+	}
+}
+
+func TestConcurrentStoreOpen(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "purpory.db")
+	t.Run("new", func(t *testing.T) { openConcurrently(t, path) })
+	t.Run("initialized", func(t *testing.T) { openConcurrently(t, path) })
+}
+
 func TestModelDecisionRemovalPreservesCanonicalDataAndBackup(t *testing.T) {
 	ctx := context.Background()
 	path := filepath.Join(t.TempDir(), "purpory.db")
-	db, err := sql.Open("sqlite", path)
+	db, err := openSQLite(path, "rwc")
 	if err != nil {
 		t.Fatal(err)
 	}
-	db.SetMaxOpenConns(1)
 	old := &Store{db: db, path: path}
 	defer old.Close()
 	if err := old.configure(ctx); err != nil {
@@ -88,6 +118,7 @@ func TestModelDecisionRemovalPreservesCanonicalDataAndBackup(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	openConcurrently(t, path)
 	current, err := Open(ctx, path)
 	if err != nil {
 		t.Fatal(err)
