@@ -79,6 +79,9 @@ func TestMaintainRemovesOnlyOrphanEmbeddingsAndPrunesHistory(t *testing.T) {
 	if err := database.SaveEmbedding(ctx, current.ID, "knowledge:gone", "gone", "test", []float64{1}); err != nil {
 		t.Fatal(err)
 	}
+	if _, err := database.db.ExecContext(ctx, `INSERT INTO search_fts(project_id, node_id, label, source, content) VALUES (?, 'knowledge:gone', 'gone', '', 'orphan fts text')`, current.ID); err != nil {
+		t.Fatal(err)
+	}
 	for index := 0; index < 105; index++ {
 		updated := fmt.Sprintf("Keep this memory, revision %d.", index+1)
 		version, err := memory.New(current.ID, entry.Key, memory.Decision, &updated, nil)
@@ -92,8 +95,14 @@ func TestMaintainRemovesOnlyOrphanEmbeddingsAndPrunesHistory(t *testing.T) {
 
 	const historyLimit = 100
 	result, err := database.Maintain(ctx, historyLimit)
-	if err != nil || result.OrphanEmbeddings != 1 || result.PrunedMemoryVersions != 6 || result.BytesBefore <= 0 || result.BytesAfter <= 0 {
+	if err != nil || result.OrphanEmbeddings != 1 || result.OrphanFTSEntries != 1 || result.PrunedMemoryVersions != 6 || result.BytesBefore <= 0 || result.BytesAfter <= 0 {
 		t.Fatalf("maintenance = %#v, %v", result, err)
+	}
+	if ids, err := database.SearchFTS(ctx, current.ID, "orphan", 5); err != nil || len(ids) != 0 {
+		t.Fatalf("orphan FTS entry survived maintenance: %#v %v", ids, err)
+	}
+	if ids, err := database.SearchFTS(ctx, current.ID, "Keep this memory", 5); err != nil || len(ids) != 1 {
+		t.Fatalf("live FTS entry was lost during maintenance: %#v %v", ids, err)
 	}
 	embeddings, err := database.Embeddings(ctx, current.ID, "test")
 	if err != nil || len(embeddings) != 1 || embeddings[0].NodeID != graph.ReferenceID(graph.KindIntent, entry.Key) {
@@ -278,5 +287,35 @@ func TestKnowledgeRoundTripAndFTSSync(t *testing.T) {
 	ids, err := database.SearchFTS(ctx, current.ID, "Project context guide", 10)
 	if err != nil || len(ids) != 1 || ids[0] != sectionNodeID {
 		t.Fatalf("ingested FTS search failed: %#v %v", ids, err)
+	}
+}
+
+func TestSearchFTSPrioritizesAllTermsBeforeORFallback(t *testing.T) {
+	ctx := context.Background()
+	database, err := Open(ctx, filepath.Join(t.TempDir(), "context.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = database.Close() })
+	if err := database.SaveProject(ctx, project.Project{ID: "demo", Name: "Demo"}); err != nil {
+		t.Fatal(err)
+	}
+	for key, val := range map[string]string{
+		"noise.one":  "margin margin margin margin report",
+		"noise.two":  "margin trend summary",
+		"exact.both": "free cash margin conversion",
+	} {
+		val := val
+		entry, err := memory.New("demo", key, memory.Note, &val, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := database.SaveMemory(ctx, entry); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ids, err := database.SearchFTS(ctx, "demo", "cash margin", 5)
+	if err != nil || len(ids) != 3 || ids[0] != graph.ReferenceID(graph.KindKnowledge, "exact.both") {
+		t.Fatalf("AND match did not rank first: %#v %v", ids, err)
 	}
 }

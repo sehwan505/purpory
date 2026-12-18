@@ -26,7 +26,7 @@ func runCLI(ctx context.Context, service *product.Service, arguments []string, i
 	switch command {
 	case "remember":
 		flags := flag.NewFlagSet(command, flag.ContinueOnError)
-		flags.SetOutput(output)
+		flags.SetOutput(io.Discard)
 		value := flags.String("value", "", "memory value")
 		source := flags.String("source", "", "source reference")
 		kind := flags.String("kind", string(memory.Note), "note, decision, or reference")
@@ -41,15 +41,15 @@ func runCLI(ctx context.Context, service *product.Service, arguments []string, i
 			return err
 		}
 		if *list {
-			if flags.NArg() != 0 || *value != "" || *source != "" || *history {
-				return errors.New("remember --list cannot be combined with a key, value, source, or history")
+			if flags.NArg() != 0 || *value != "" || *source != "" || *history || *deleteMemory || *confirm || *batch != "" || *apply {
+				return errors.New("remember --list cannot be combined with a key or other operation flags")
 			}
 			result, err := service.Memories(ctx, *prefix)
 			return writeJSON(output, result, err)
 		}
 		if *history {
-			if flags.NArg() != 1 || *value != "" || *source != "" || *prefix != "" {
-				return errors.New("remember --history requires one key and no value, source, or prefix")
+			if flags.NArg() != 1 || *value != "" || *source != "" || *prefix != "" || *deleteMemory || *confirm || *batch != "" || *apply {
+				return errors.New("remember --history requires one key and cannot be combined with other operation flags")
 			}
 			result, err := service.MemoryVersions(ctx, flags.Arg(0))
 			return writeJSON(output, result, err)
@@ -98,7 +98,7 @@ func runCLI(ctx context.Context, service *product.Service, arguments []string, i
 		return writeJSON(output, result, err)
 	case "get":
 		flags := flag.NewFlagSet(command, flag.ContinueOnError)
-		flags.SetOutput(output)
+		flags.SetOutput(io.Discard)
 		jsonOutput := flags.Bool("json", false, "write the memory as JSON")
 		if err := parseFlags(flags, arguments[1:]); err != nil {
 			return err
@@ -117,7 +117,7 @@ func runCLI(ctx context.Context, service *product.Service, arguments []string, i
 		return err
 	case "link":
 		flags := flag.NewFlagSet(command, flag.ContinueOnError)
-		flags.SetOutput(output)
+		flags.SetOutput(io.Discard)
 		relation := flags.String("relation", "", "relationship label (default: related_to)")
 		list := flags.Bool("list", false, "list links")
 		deleteLink := flags.Bool("delete", false, "delete a link")
@@ -126,8 +126,8 @@ func runCLI(ctx context.Context, service *product.Service, arguments []string, i
 			return err
 		}
 		if *list {
-			if *deleteLink || flags.NArg() > 1 {
-				return errors.New("link --list accepts at most one key")
+			if *deleteLink || *relation != "" || flags.NArg() > 1 {
+				return errors.New("link --list cannot be combined with --delete or --relation and accepts at most one key")
 			}
 			key := ""
 			if flags.NArg() == 1 {
@@ -164,7 +164,7 @@ func runCLI(ctx context.Context, service *product.Service, arguments []string, i
 		return err
 	case "query":
 		flags := flag.NewFlagSet(command, flag.ContinueOnError)
-		flags.SetOutput(output)
+		flags.SetOutput(io.Discard)
 		limit := flags.Int("limit", defaultQueryLimit, "maximum results")
 		jsonOutput := flags.Bool("json", false, "write the result as JSON")
 		if err := parseFlags(flags, arguments[1:]); err != nil {
@@ -187,7 +187,7 @@ func runCLI(ctx context.Context, service *product.Service, arguments []string, i
 		return err
 	case "ingest":
 		flags := flag.NewFlagSet(command, flag.ContinueOnError)
-		flags.SetOutput(output)
+		flags.SetOutput(io.Discard)
 		jsonOutput := flags.Bool("json", false, "write the ingest result as JSON")
 		if err := parseFlags(flags, arguments[1:]); err != nil {
 			return err
@@ -317,7 +317,7 @@ func runModelProviderCommand(ctx context.Context, service *product.Service, argu
 	}
 	provider := arguments[1]
 	flags := flag.NewFlagSet("model provider configure", flag.ContinueOnError)
-	flags.SetOutput(output)
+	flags.SetOutput(io.Discard)
 	endpoint := flags.String("url", "", "OpenAI-compatible base URL")
 	apiKeyStdin := flags.Bool("api-key-stdin", false, "read the API key from stdin")
 	if err := parseFlags(flags, arguments[2:]); err != nil {

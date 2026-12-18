@@ -48,6 +48,10 @@ func (s *Store) Knowledge(ctx context.Context, projectID string) ([]graph.Node, 
 		}
 		nodes = append(nodes, node)
 	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return nil, nil, fmt.Errorf("load knowledge: rows: %w", err)
+	}
 	if err := rows.Close(); err != nil {
 		return nil, nil, fmt.Errorf("load knowledge: close nodes: %w", err)
 	}
@@ -86,6 +90,10 @@ func (s *Store) Graph(ctx context.Context, projectID string) ([]graph.Node, []gr
 			return nil, nil, fmt.Errorf("load graph: scan node: %w", err)
 		}
 		nodes = append(nodes, node)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return nil, nil, fmt.Errorf("load graph: rows: %w", err)
 	}
 	if err := rows.Close(); err != nil {
 		return nil, nil, fmt.Errorf("load graph: close nodes: %w", err)
@@ -246,13 +254,38 @@ func deleteSearchFTSNode(ctx context.Context, database databaseRunner, projectID
 }
 
 func (s *Store) SearchFTS(ctx context.Context, projectID, query string, limit int) ([]string, error) {
-	match := ftsQuery(query)
-	if match == "" {
+	terms := ftsTerms(query)
+	if len(terms) == 0 {
 		return nil, nil
 	}
 	if limit <= 0 {
 		limit = 20
 	}
+	ids, err := s.searchFTSMatch(ctx, projectID, strings.Join(terms, " AND "), limit)
+	if err != nil || len(terms) == 1 || len(ids) >= limit {
+		return ids, err
+	}
+	fallback, err := s.searchFTSMatch(ctx, projectID, strings.Join(terms, " OR "), limit)
+	if err != nil {
+		return nil, err
+	}
+	seen := make(map[string]bool, len(ids))
+	for _, id := range ids {
+		seen[id] = true
+	}
+	for _, id := range fallback {
+		if !seen[id] {
+			seen[id] = true
+			ids = append(ids, id)
+			if len(ids) == limit {
+				break
+			}
+		}
+	}
+	return ids, nil
+}
+
+func (s *Store) searchFTSMatch(ctx context.Context, projectID, match string, limit int) ([]string, error) {
 	rows, err := s.db.QueryContext(ctx, `
 		SELECT node_id FROM search_fts
 		WHERE project_id = ? AND search_fts MATCH ?
@@ -274,12 +307,12 @@ func (s *Store) SearchFTS(ctx context.Context, projectID, query string, limit in
 	return ids, rows.Err()
 }
 
-func ftsQuery(raw string) string {
+func ftsTerms(raw string) []string {
 	tokens := strings.FieldsFunc(strings.TrimSpace(raw), func(r rune) bool {
 		return !unicode.IsLetter(r) && !unicode.IsNumber(r)
 	})
 	if len(tokens) == 0 {
-		return ""
+		return nil
 	}
 	seen := map[string]bool{}
 	parts := make([]string, 0, len(tokens))
@@ -294,5 +327,5 @@ func ftsQuery(raw string) string {
 			break
 		}
 	}
-	return strings.Join(parts, " OR ")
+	return parts
 }

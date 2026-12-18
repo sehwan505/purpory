@@ -44,46 +44,100 @@ type Changes struct {
 	Unchanged int `json:"unchanged"`
 }
 
-// DiscoverPath catalogs a local directory or a single regular file without
-// inspecting Git metadata or parent directories.
-func DiscoverPath(ctx context.Context, target string) (string, []Material, error) {
+// Scope describes the canonical filesystem target of one ingest invocation so
+// sequential ingests update only their own directory prefix or single file.
+type Scope struct {
+	Root  string
+	URI   string
+	IsDir bool
+}
+
+func (s Scope) Matches(uri string) bool {
+	if s.IsDir {
+		return strings.HasPrefix(uri, s.URI)
+	}
+	return uri == s.URI
+}
+
+// DiscoverPath catalogs a local directory or a single regular file using
+// canonical absolute file URIs without inspecting Git metadata or parent
+// directories.
+func DiscoverPath(ctx context.Context, target string) (Scope, []Material, error) {
 	if strings.TrimSpace(target) == "" {
-		return "", nil, fmt.Errorf("discover materials: path is empty")
+		return Scope{}, nil, fmt.Errorf("discover materials: path is empty")
 	}
 	absolute, err := filepath.Abs(target)
 	if err != nil {
-		return "", nil, fmt.Errorf("discover materials: resolve path: %w", err)
+		return Scope{}, nil, fmt.Errorf("discover materials: resolve path: %w", err)
 	}
 	resolved, err := filepath.EvalSymlinks(absolute)
 	if err != nil {
-		return "", nil, fmt.Errorf("discover materials: resolve path: %w", err)
+		return Scope{}, nil, fmt.Errorf("discover materials: resolve path: %w", err)
 	}
+	resolved = filepath.Clean(resolved)
 	info, err := os.Stat(resolved)
 	if err != nil {
-		return "", nil, fmt.Errorf("discover materials: inspect path: %w", err)
+		return Scope{}, nil, fmt.Errorf("discover materials: inspect path: %w", err)
 	}
 	if !info.IsDir() {
 		if !info.Mode().IsRegular() {
-			return "", nil, fmt.Errorf("discover materials: unsupported file type %q", target)
+			return Scope{}, nil, fmt.Errorf("discover materials: unsupported file type %q", target)
 		}
 		root := filepath.Dir(resolved)
 		if IgnorePath(root, resolved) {
-			return root, nil, nil
+			return Scope{}, nil, fmt.Errorf("discover materials: path %q is ignored", target)
 		}
-		item, err := catalog(ctx, resolved, filepath.ToSlash(filepath.Base(resolved)))
+		uri := fileURI(resolved)
+		item, err := catalogURI(ctx, resolved, uri)
 		if err != nil {
-			return "", nil, err
+			return Scope{}, nil, err
 		}
-		return root, []Material{item}, nil
+		return Scope{Root: root, URI: uri, IsDir: false}, []Material{item}, nil
 	}
-	materials, err := Discover(ctx, resolved)
+	materials, err := discoverCanonical(ctx, resolved)
 	if err != nil {
-		return "", nil, err
+		return Scope{}, nil, err
 	}
-	return resolved, materials, nil
+	prefix := fileURI(resolved)
+	if !strings.HasSuffix(prefix, "/") {
+		prefix += "/"
+	}
+	return Scope{Root: resolved, URI: prefix, IsDir: true}, materials, nil
 }
 
-// Discover catalogs local files under root using plain directory walking.
+func discoverCanonical(ctx context.Context, root string) ([]Material, error) {
+	var materials []Material
+	err := filepath.WalkDir(root, func(path string, entry fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if entry.IsDir() {
+			if path != root && IgnorePath(root, path) {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if !entry.Type().IsRegular() || IgnorePath(root, path) {
+			return nil
+		}
+		value, err := catalogURI(ctx, path, fileURI(path))
+		if err != nil {
+			return err
+		}
+		materials = append(materials, value)
+		return nil
+	})
+	if err != nil {
+		return nil, fmt.Errorf("discover materials: %w", err)
+	}
+	sort.Slice(materials, func(i, j int) bool { return materials[i].URI < materials[j].URI })
+	return materials, nil
+}
+
+// Discover catalogs local regular files under root with root-relative URIs.
 func Discover(ctx context.Context, root string) ([]Material, error) {
 	var materials []Material
 	err := filepath.WalkDir(root, func(path string, entry fs.DirEntry, walkErr error) error {
@@ -99,14 +153,14 @@ func Discover(ctx context.Context, root string) ([]Material, error) {
 			}
 			return nil
 		}
-		if entry.Type()&os.ModeSymlink != 0 || IgnorePath(root, path) {
+		if !entry.Type().IsRegular() || IgnorePath(root, path) {
 			return nil
 		}
 		relative, err := filepath.Rel(root, path)
 		if err != nil {
 			return fmt.Errorf("discover material path: %w", err)
 		}
-		value, err := catalog(ctx, path, filepath.ToSlash(relative))
+		value, err := catalogURI(ctx, path, "file:"+filepath.ToSlash(relative))
 		if err != nil {
 			return err
 		}
@@ -120,18 +174,21 @@ func Discover(ctx context.Context, root string) ([]Material, error) {
 	return materials, nil
 }
 
-func catalog(ctx context.Context, path, relative string) (Material, error) {
+func fileURI(cleanPath string) string {
+	return "file:" + filepath.ToSlash(filepath.Clean(cleanPath))
+}
+
+func catalogURI(ctx context.Context, path, uri string) (Material, error) {
 	info, err := os.Stat(path)
 	if err != nil {
-		return Material{}, fmt.Errorf("discover material %s: %w", relative, err)
+		return Material{}, fmt.Errorf("discover material %s: %w", uri, err)
 	}
 	hash, err := fileHash(ctx, path)
 	if err != nil {
-		return Material{}, fmt.Errorf("discover material %s: %w", relative, err)
+		return Material{}, fmt.Errorf("discover material %s: %w", uri, err)
 	}
-	uri := "file:" + relative
 	return Material{
-		ID: stableID(uri), URI: uri, MediaType: mediaType(relative), Hash: hash,
+		ID: stableID(uri), URI: uri, MediaType: mediaType(path), Hash: hash,
 		Size: info.Size(), ModifiedAt: info.ModTime().Unix(),
 	}, nil
 }
@@ -168,19 +225,23 @@ func Diff(previous, current []Material) (Changes, []Material) {
 }
 
 func RelativePath(value Material) (string, error) {
-	relative, found := strings.CutPrefix(value.URI, "file:")
-	if !found || relative == "" || filepath.IsAbs(relative) {
+	target, found := strings.CutPrefix(value.URI, "file:")
+	if !found || target == "" {
 		return "", fmt.Errorf("material path: unsupported URI %q", value.URI)
 	}
-	return relative, nil
+	return target, nil
 }
 
 func Path(root string, value Material) (string, error) {
-	relative, err := RelativePath(value)
+	target, err := RelativePath(value)
 	if err != nil {
 		return "", err
 	}
-	path := filepath.Join(root, filepath.FromSlash(relative))
+	native := filepath.FromSlash(target)
+	path := native
+	if !filepath.IsAbs(native) {
+		path = filepath.Join(root, native)
+	}
 	cleanRoot, err := filepath.Abs(root)
 	if err != nil {
 		return "", fmt.Errorf("material path: %w", err)

@@ -45,7 +45,7 @@ func Run(arguments []string, input io.Reader, output, errorOutput io.Writer) int
 		}
 		return 0
 	}
-	if len(config.Args) >= 2 && config.Args[0] == "model" && config.Args[1] == "provider" {
+	if config.Args[0] == "model" {
 		service, err := product.OpenGlobal(context.Background(), config.DBPath)
 		if err != nil {
 			fmt.Fprintf(errorOutput, "purpory: %v\n", err)

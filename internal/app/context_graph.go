@@ -32,7 +32,7 @@ func (s *Service) contextGraph(ctx context.Context) (contextGraph, error) {
 }
 
 func newContextGraph(memories []memory.Memory, links []memory.Link, nodes []graph.Node, edges []graph.Edge) contextGraph {
-	result := contextGraph{nodes: nodes, edges: append([]graph.Edge(nil), edges...), memoryByNode: map[string]memory.Memory{}}
+	result := contextGraph{nodes: nodes, memoryByNode: map[string]memory.Memory{}}
 	nodeByKey := make(map[string]string, len(memories))
 	for index := range result.nodes {
 		result.nodes[index].Path = graph.TopicPath(result.nodes[index])
@@ -42,11 +42,22 @@ func newContextGraph(memories []memory.Memory, links []memory.Link, nodes []grap
 		result.memoryByNode[id] = entry
 		nodeByKey[entry.Key] = id
 	}
+	seenEdges := make(map[string]bool, len(edges)+len(links))
+	addEdge := func(edge graph.Edge) {
+		key := edge.SourceID + "\x00" + edge.TargetID + "\x00" + edge.Relation
+		if !seenEdges[key] {
+			seenEdges[key] = true
+			result.edges = append(result.edges, edge)
+		}
+	}
+	for _, edge := range edges {
+		addEdge(edge)
+	}
 	for _, link := range links {
 		sourceID, sourceOK := nodeByKey[link.FromKey]
 		targetID, targetOK := nodeByKey[link.ToKey]
 		if sourceOK && targetOK {
-			result.edges = append(result.edges, graph.Edge{
+			addEdge(graph.Edge{
 				SourceID:   sourceID,
 				TargetID:   targetID,
 				Relation:   link.Relation,

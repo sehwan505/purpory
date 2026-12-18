@@ -274,7 +274,7 @@ func (s *Service) Get(ctx context.Context, key string) (GetResult, error) {
 	if !errors.Is(err, sql.ErrNoRows) {
 		return GetResult{}, err
 	}
-	// Fallback to ingested node lookup by ID or URI/label.
+	// Fallback to TopicPath/node lookup; if it resolves to a durable memory, return Memory + Links.
 	contextGraph, graphErr := s.contextGraph(ctx)
 	if graphErr != nil {
 		return GetResult{}, graphErr
@@ -282,6 +282,13 @@ func (s *Service) Get(ctx context.Context, key string) (GetResult, error) {
 	node, found := contextGraph.find(key)
 	if !found {
 		return GetResult{}, fmt.Errorf("get %q: %w", key, sql.ErrNoRows)
+	}
+	if entry, ok := contextGraph.memoryByNode[node.ID]; ok {
+		links, linkErr := s.store.Links(ctx, s.project.ID, entry.Key)
+		if linkErr != nil {
+			return GetResult{}, linkErr
+		}
+		return GetResult{Memory: &entry, Links: links}, nil
 	}
 	return GetResult{Node: &node}, nil
 }
@@ -298,7 +305,8 @@ func (s *Service) Query(ctx context.Context, query string, limit int) (QueryResu
 	if err != nil {
 		return QueryResult{}, err
 	}
-	ftsIDs, err := s.store.SearchFTS(ctx, s.project.ID, query, max(limit*4, 16))
+	seedLimit := max(limit, 16)
+	ftsIDs, err := s.store.SearchFTS(ctx, s.project.ID, query, max(seedLimit*2, 32))
 	if err != nil {
 		return QueryResult{}, err
 	}
@@ -306,8 +314,8 @@ func (s *Service) Query(ctx context.Context, query string, limit int) (QueryResu
 	if err != nil {
 		return QueryResult{}, err
 	}
-	exact := mergeUniqueIDs(ftsIDs, contextGraph.seeds(query))
-	ranked := graph.TypedPPR(contextGraph.nodes, contextGraph.edges, pprSeeds(semantic, exact))
+	exactIDs := contextGraph.seeds(query)
+	ranked := graph.TypedPPR(contextGraph.nodes, contextGraph.edges, pprSeeds(semantic, exactIDs, ftsIDs, seedLimit))
 	byID := make(map[string]graph.Node, len(contextGraph.nodes))
 	for _, node := range contextGraph.nodes {
 		byID[node.ID] = node
@@ -321,13 +329,13 @@ func (s *Service) Query(ctx context.Context, query string, limit int) (QueryResu
 		ftsSet[id] = true
 	}
 	exactSet := map[string]bool{}
-	for _, id := range exact {
+	for _, id := range exactIDs {
 		exactSet[id] = true
 	}
 	matches := make([]QueryMatch, 0, limit)
 	for _, rank := range ranked {
 		node, found := byID[rank.NodeID]
-		if !found || strings.TrimSpace(node.Content) == "" && strings.TrimSpace(node.MaterialURI) == "" && !exactSet[node.ID] {
+		if !found || strings.TrimSpace(node.Content) == "" && strings.TrimSpace(node.MaterialURI) == "" && !exactSet[node.ID] && !ftsSet[node.ID] {
 			continue
 		}
 		signals := []QuerySignal{{Kind: "typed-ppr", Score: rank.Score}}
@@ -336,7 +344,8 @@ func (s *Service) Query(ctx context.Context, query string, limit int) (QueryResu
 		}
 		if ftsSet[node.ID] {
 			signals = append(signals, QuerySignal{Kind: "fts"})
-		} else if exactSet[node.ID] {
+		}
+		if exactSet[node.ID] {
 			signals = append(signals, QuerySignal{Kind: "exact"})
 		}
 		match := QueryMatch{
@@ -369,7 +378,9 @@ func (s *Service) Query(ctx context.Context, query string, limit int) (QueryResu
 	return QueryResult{Matches: matches, Paths: contextGraph.branches(query, limit)}, nil
 }
 
-// Ingest optionally scans a local directory or file into the project's observed search index.
+// Ingest optionally scans a local directory or file into the project's observed
+// search index, updating only the ingested path scope while preserving materials
+// previously ingested from other paths.
 func (s *Service) Ingest(ctx context.Context, targetPath string) (IngestResult, error) {
 	s.ingest.Lock()
 	defer s.ingest.Unlock()
@@ -377,46 +388,56 @@ func (s *Service) Ingest(ctx context.Context, targetPath string) (IngestResult, 
 	if err != nil {
 		return IngestResult{}, err
 	}
-	root, materials, err := material.DiscoverPath(ctx, targetPath)
+	scope, discovered, err := material.DiscoverPath(ctx, targetPath)
 	if err != nil {
 		return IngestResult{}, err
 	}
-	for index := range materials {
-		materials[index].Processor = extract.Processor(materials[index])
+	for index := range discovered {
+		discovered[index].Processor = extract.Processor(discovered[index])
 	}
-	sort.Slice(materials, func(i, j int) bool { return materials[i].URI < materials[j].URI })
+	sort.Slice(discovered, func(i, j int) bool { return discovered[i].URI < discovered[j].URI })
 	stored, err := s.store.Materials(ctx, s.project.ID)
 	if err != nil {
 		return IngestResult{}, err
 	}
-	changes, changed := material.Diff(stored, materials)
+	var inScopePrevious, retainedMaterials []material.Material
+	for _, item := range stored {
+		if scope.Matches(item.URI) {
+			inScopePrevious = append(inScopePrevious, item)
+		} else {
+			retainedMaterials = append(retainedMaterials, item)
+		}
+	}
+	changes, changed := material.Diff(inScopePrevious, discovered)
+	allMaterials := append(retainedMaterials, discovered...)
+	sort.Slice(allMaterials, func(i, j int) bool { return allMaterials[i].URI < allMaterials[j].URI })
 	oldNodes, oldClaims, err := s.store.Knowledge(ctx, s.project.ID)
 	if err != nil {
 		return IngestResult{}, err
 	}
-	currentIDs := make(map[string]bool, len(materials))
-	changedIDs := make(map[string]bool, len(changed))
-	for _, value := range materials {
-		currentIDs[value.ID] = true
+	keptIDs := make(map[string]bool, len(allMaterials))
+	for _, value := range allMaterials {
+		keptIDs[value.ID] = true
 	}
+	changedIDs := make(map[string]bool, len(changed))
 	for _, value := range changed {
 		changedIDs[value.ID] = true
 	}
 	var nodes []graph.Node
 	for _, node := range oldNodes {
-		if currentIDs[node.MaterialID] && !changedIDs[node.MaterialID] {
+		if keptIDs[node.MaterialID] && !changedIDs[node.MaterialID] {
 			nodes = append(nodes, node)
 		}
 	}
 	var claims []graph.Claim
 	for _, claim := range oldClaims {
-		if currentIDs[claim.MaterialID] && !changedIDs[claim.MaterialID] {
+		if keptIDs[claim.MaterialID] && !changedIDs[claim.MaterialID] {
 			claims = append(claims, claim)
 		}
 	}
-	result := IngestResult{Path: root, MaterialCount: len(materials), Processed: len(changed), Changes: changes}
+	result := IngestResult{Path: scope.Root, MaterialCount: len(discovered), Processed: len(changed), Changes: changes}
 	for _, value := range changed {
-		facts, extractErr := extract.Material(ctx, root, value)
+		facts, extractErr := extract.Material(ctx, scope.Root, value)
 		if errors.Is(extractErr, extract.ErrMaterialChanged) {
 			return IngestResult{}, extractErr
 		}
@@ -432,7 +453,7 @@ func (s *Service) Ingest(ctx context.Context, targetPath string) (IngestResult, 
 		return left.MaterialID+left.SourceID+left.TargetID+left.TargetLabel+left.Relation < right.MaterialID+right.SourceID+right.TargetID+right.TargetLabel+right.Relation
 	})
 	edges := resolve.Claims(nodes, claims)
-	if err := s.store.ReplaceKnowledge(ctx, s.project.ID, materials, nodes, claims, edges, revision); err != nil {
+	if err := s.store.ReplaceKnowledge(ctx, s.project.ID, allMaterials, nodes, claims, edges, revision); err != nil {
 		return IngestResult{}, err
 	}
 	result.EntityCount = len(nodes)
@@ -440,26 +461,8 @@ func (s *Service) Ingest(ctx context.Context, targetPath string) (IngestResult, 
 	return result, nil
 }
 
-func (s *Service) ModelStatus(ctx context.Context) ollama.Status {
-	return s.ollama.Status(ctx)
-}
-
 func (s *Service) Models(ctx context.Context) ([]ollama.Model, error) {
 	return s.ollama.Models(ctx)
-}
-
-func mergeUniqueIDs(first, second []string) []string {
-	seen := make(map[string]bool, len(first)+len(second))
-	result := make([]string, 0, len(first)+len(second))
-	for _, list := range [][]string{first, second} {
-		for _, id := range list {
-			if !seen[id] {
-				seen[id] = true
-				result = append(result, id)
-			}
-		}
-	}
-	return result
 }
 
 func nodeLocation(node graph.Node) string {

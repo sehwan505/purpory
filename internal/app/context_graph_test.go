@@ -23,16 +23,17 @@ func TestContextGraphProjectsMemoryLinks(t *testing.T) {
 		{ID: memoryNodeID(second), Label: second.Key, Kind: graph.KindKnowledge, Ref: second.Key, Owner: graph.OwnerDurable, State: graph.StateActive, Content: secondVal},
 	}
 	links := []memory.Link{{FromKey: first.Key, ToKey: second.Key, Relation: "supports"}}
-	current := newContextGraph([]memory.Memory{first, second}, links, nodes, nil)
+	duplicateEdges := []graph.Edge{{SourceID: memoryNodeID(first), TargetID: memoryNodeID(second), Relation: "supports", Owner: graph.OwnerDurable}}
+	current := newContextGraph([]memory.Memory{first, second}, links, nodes, duplicateEdges)
 	if len(current.edges) != 1 || current.edges[0].SourceID != memoryNodeID(first) || current.edges[0].TargetID != memoryNodeID(second) || current.edges[0].Relation != "supports" {
-		t.Fatalf("memory link was not projected into graph: %#v", current.edges)
+		t.Fatalf("memory link was not projected or deduplicated in graph: %#v", current.edges)
 	}
 }
 
-func TestPPRSeedsKeepSemanticAndExactActive(t *testing.T) {
+func TestPPRSeedsKeepSemanticExactAndFTSRanked(t *testing.T) {
 	semantic := []semanticMatch{{node: graph.Node{ID: "semantic"}, score: 0.8}}
-	seeds := pprSeeds(semantic, []string{"exact"})
-	if seeds["semantic"] != 1 || seeds["exact"] != 1 {
+	seeds := pprSeeds(semantic, []string{"exact1", "exact2"}, []string{"fts1", "fts2"}, 16)
+	if seeds["semantic"] != 1 || seeds["exact1"] <= seeds["exact2"] || seeds["fts1"] <= seeds["fts2"] {
 		t.Fatalf("unexpected personalized seeds: %#v", seeds)
 	}
 }

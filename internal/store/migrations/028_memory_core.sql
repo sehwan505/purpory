@@ -42,7 +42,22 @@ JOIN nodes s ON s.project_id = e.project_id AND s.id = e.source_id
 JOIN nodes t ON t.project_id = e.project_id AND t.id = e.target_id
 JOIN memories ms ON ms.project_id = e.project_id AND ms.key = s.ref
 JOIN memories mt ON mt.project_id = e.project_id AND mt.key = t.ref
-WHERE e.owner = 'durable' AND e.state = 'active' AND s.ref != t.ref AND e.relation != '';
+WHERE e.owner = 'durable' AND e.state = 'active'
+  AND s.owner = 'durable' AND t.owner = 'durable'
+  AND s.state = 'active' AND t.state = 'active'
+  AND s.ref != t.ref AND e.relation != '';
+
+DELETE FROM edges
+WHERE owner = 'durable' AND state = 'active' AND EXISTS (
+    SELECT 1
+    FROM nodes s
+    JOIN nodes t ON t.project_id = edges.project_id AND t.id = edges.target_id
+    JOIN memory_links ml ON ml.project_id = edges.project_id
+        AND ml.from_key = s.ref AND ml.to_key = t.ref AND ml.relation = edges.relation
+    WHERE s.project_id = edges.project_id AND s.id = edges.source_id
+      AND s.owner = 'durable' AND t.owner = 'durable'
+      AND s.state = 'active' AND t.state = 'active'
+);
 
 CREATE VIRTUAL TABLE search_fts USING fts5(
     project_id UNINDEXED,

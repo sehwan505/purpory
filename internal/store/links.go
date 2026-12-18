@@ -3,7 +3,6 @@ package store
 import (
 	"context"
 	"database/sql"
-	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -16,16 +15,21 @@ func (s *Store) SaveLink(ctx context.Context, projectID, fromKey, toKey, relatio
 	if err != nil {
 		return memory.Link{}, err
 	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return memory.Link{}, fmt.Errorf("save link: begin: %w", err)
+	}
+	defer tx.Rollback()
 	for _, key := range []string{link.FromKey, link.ToKey} {
 		var exists int
-		if err := s.db.QueryRowContext(ctx, `SELECT count(*) FROM memories WHERE project_id = ? AND key = ?`, projectID, key).Scan(&exists); err != nil {
+		if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM memories WHERE project_id = ? AND key = ?`, projectID, key).Scan(&exists); err != nil {
 			return memory.Link{}, fmt.Errorf("save link: check memory %q: %w", key, err)
 		}
 		if exists == 0 {
 			return memory.Link{}, fmt.Errorf("save link: memory %q: %w", key, sql.ErrNoRows)
 		}
 	}
-	if _, err := s.db.ExecContext(ctx, `
+	if _, err := tx.ExecContext(ctx, `
 		INSERT INTO memory_links (project_id, from_key, to_key, relation)
 		VALUES (?, ?, ?, ?)
 		ON CONFLICT(project_id, from_key, to_key, relation) DO NOTHING
@@ -33,10 +37,13 @@ func (s *Store) SaveLink(ctx context.Context, projectID, fromKey, toKey, relatio
 		return memory.Link{}, fmt.Errorf("save link: %w", err)
 	}
 	var created int64
-	if err := s.db.QueryRowContext(ctx, `
+	if err := tx.QueryRowContext(ctx, `
 		SELECT created_at FROM memory_links WHERE project_id = ? AND from_key = ? AND to_key = ? AND relation = ?
 	`, projectID, link.FromKey, link.ToKey, link.Relation).Scan(&created); err != nil {
 		return memory.Link{}, fmt.Errorf("save link: load: %w", err)
+	}
+	if err := tx.Commit(); err != nil {
+		return memory.Link{}, fmt.Errorf("save link: commit: %w", err)
 	}
 	link.CreatedAt = time.Unix(created, 0).UTC().Format(time.RFC3339)
 	return link, nil
@@ -114,5 +121,3 @@ func deleteMemoryLinks(ctx context.Context, database databaseRunner, projectID, 
 	}
 	return nil
 }
-
-var _ = errors.Is

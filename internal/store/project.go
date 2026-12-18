@@ -64,6 +64,9 @@ func (s *Store) Projects(ctx context.Context) ([]project.Project, error) {
 	return values, rows.Err()
 }
 
+// RemoveProject soft-unregisters a project (registered = 0) and clears
+// default.project if it pointed to that ID. Stored memories and history are
+// preserved and become available again if the same ID is re-added later.
 func (s *Store) RemoveProject(ctx context.Context, id string) (bool, error) {
 	id = strings.TrimSpace(id)
 	tx, err := s.db.BeginTx(ctx, nil)

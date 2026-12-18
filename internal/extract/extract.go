@@ -101,12 +101,12 @@ func Material(ctx context.Context, root string, value material.Material) (Facts,
 	var facts Facts
 	switch value.MediaType {
 	case "text/markdown":
-		facts, err = extractMarkdown(ctx, reader, relative, value.ID, result)
+		facts, err = extractMarkdown(ctx, reader, value.URI, value.ID, result)
 	case "text/x-go":
-		facts, err = extractGo(ctx, reader, relative, value.ID, result)
+		facts, err = extractGo(ctx, reader, relative, value.URI, value.ID, result)
 	default:
 		if patterns := declarations[value.MediaType]; len(patterns) > 0 {
-			facts, err = extractText(ctx, reader, relative, value.ID, result, patterns)
+			facts, err = extractText(ctx, reader, value.URI, value.ID, result, patterns)
 		} else if strings.HasPrefix(value.MediaType, "text/") || value.MediaType == "application/json" || value.MediaType == "application/yaml" || value.MediaType == "application/xml" {
 			facts, err = extractContent(ctx, reader, result)
 		} else {
@@ -125,7 +125,7 @@ func Material(ctx context.Context, root string, value material.Material) (Facts,
 	return facts, err
 }
 
-func extractMarkdown(ctx context.Context, reader io.Reader, relative, materialID string, result Facts) (Facts, error) {
+func extractMarkdown(ctx context.Context, reader io.Reader, materialURI, materialID string, result Facts) (Facts, error) {
 	scanner := bufio.NewScanner(reader)
 	scanner.Buffer(make([]byte, 64<<10), 1<<20)
 	parents := [7]string{}
@@ -161,7 +161,7 @@ func extractMarkdown(ctx context.Context, reader io.Reader, relative, materialID
 		occurrences[key]++
 		ref := entityID(materialID, "section", label, occurrences[key])
 		id := graph.ReferenceID(graph.KindKnowledge, ref)
-		result.Nodes = append(result.Nodes, graph.Node{ID: id, Label: label, Kind: graph.KindKnowledge, Subkind: "section", Ref: ref, MaterialID: materialID, MaterialURI: "file:" + relative, Locator: fmt.Sprintf("line:%d", line)})
+		result.Nodes = append(result.Nodes, graph.Node{ID: id, Label: label, Kind: graph.KindKnowledge, Subkind: "section", Ref: ref, MaterialID: materialID, MaterialURI: materialURI, Locator: fmt.Sprintf("line:%d", line)})
 		active = len(result.Nodes) - 1
 		parent := result.Nodes[0].ID
 		for candidate := level - 1; candidate > 0; candidate-- {
@@ -221,7 +221,7 @@ func appendContent(destination *string, line string) {
 	*destination += line
 }
 
-func extractText(ctx context.Context, reader io.Reader, relative, materialID string, result Facts, patterns []pattern) (Facts, error) {
+func extractText(ctx context.Context, reader io.Reader, materialURI, materialID string, result Facts, patterns []pattern) (Facts, error) {
 	scanner := bufio.NewScanner(reader)
 	scanner.Buffer(make([]byte, 64<<10), 1<<20)
 	occurrences := map[string]int{}
@@ -239,7 +239,7 @@ func extractText(ctx context.Context, reader io.Reader, relative, materialID str
 			occurrences[key]++
 			ref := entityID(materialID, candidate.kind, label, occurrences[key])
 			id := graph.ReferenceID(graph.KindKnowledge, ref)
-			result.Nodes = append(result.Nodes, graph.Node{ID: id, Label: label, Kind: graph.KindKnowledge, Subkind: candidate.kind, Ref: ref, MaterialID: materialID, MaterialURI: "file:" + relative, Locator: fmt.Sprintf("line:%d", line)})
+			result.Nodes = append(result.Nodes, graph.Node{ID: id, Label: label, Kind: graph.KindKnowledge, Subkind: candidate.kind, Ref: ref, MaterialID: materialID, MaterialURI: materialURI, Locator: fmt.Sprintf("line:%d", line)})
 			result.Claims = append(result.Claims, graph.Claim{MaterialID: materialID, SourceID: result.Nodes[0].ID, TargetID: id, Relation: "contains"})
 			break
 		}
@@ -250,7 +250,7 @@ func extractText(ctx context.Context, reader io.Reader, relative, materialID str
 	return result, nil
 }
 
-func extractGo(ctx context.Context, reader io.Reader, relative, materialID string, result Facts) (Facts, error) {
+func extractGo(ctx context.Context, reader io.Reader, relative, materialURI, materialID string, result Facts) (Facts, error) {
 	set := token.NewFileSet()
 	parsed, err := parser.ParseFile(set, relative, reader, parser.SkipObjectResolution)
 	if err != nil {
@@ -268,7 +268,7 @@ func extractGo(ctx context.Context, reader io.Reader, relative, materialID strin
 			}
 			ref := entityID(materialID, "function", label, 1)
 			id := graph.ReferenceID(graph.KindKnowledge, ref)
-			result.Nodes = append(result.Nodes, graph.Node{ID: id, Label: label, Kind: graph.KindKnowledge, Subkind: "function", Ref: ref, MaterialID: materialID, MaterialURI: "file:" + relative, Locator: fmt.Sprintf("line:%d", set.Position(value.Pos()).Line)})
+			result.Nodes = append(result.Nodes, graph.Node{ID: id, Label: label, Kind: graph.KindKnowledge, Subkind: "function", Ref: ref, MaterialID: materialID, MaterialURI: materialURI, Locator: fmt.Sprintf("line:%d", set.Position(value.Pos()).Line)})
 			result.Claims = append(result.Claims, graph.Claim{MaterialID: materialID, SourceID: result.Nodes[0].ID, TargetID: id, Relation: "contains"})
 			seenCalls := map[string]bool{}
 			ast.Inspect(value.Body, func(node ast.Node) bool {
@@ -292,7 +292,7 @@ func extractGo(ctx context.Context, reader io.Reader, relative, materialID strin
 				}
 				ref := entityID(materialID, "type", typeSpec.Name.Name, 1)
 				id := graph.ReferenceID(graph.KindKnowledge, ref)
-				result.Nodes = append(result.Nodes, graph.Node{ID: id, Label: typeSpec.Name.Name, Kind: graph.KindKnowledge, Subkind: "type", Ref: ref, MaterialID: materialID, MaterialURI: "file:" + relative, Locator: fmt.Sprintf("line:%d", set.Position(typeSpec.Pos()).Line)})
+				result.Nodes = append(result.Nodes, graph.Node{ID: id, Label: typeSpec.Name.Name, Kind: graph.KindKnowledge, Subkind: "type", Ref: ref, MaterialID: materialID, MaterialURI: materialURI, Locator: fmt.Sprintf("line:%d", set.Position(typeSpec.Pos()).Line)})
 				result.Claims = append(result.Claims, graph.Claim{MaterialID: materialID, SourceID: result.Nodes[0].ID, TargetID: id, Relation: "contains"})
 			}
 		}

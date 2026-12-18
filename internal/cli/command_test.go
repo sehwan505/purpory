@@ -253,3 +253,72 @@ func TestMemoryLifecycleCLI(t *testing.T) {
 		t.Fatalf("confirm CLI failed: %q %v", output.String(), err)
 	}
 }
+
+func TestModelCommandsWorkWithoutProjectOrDefault(t *testing.T) {
+	database := filepath.Join(t.TempDir(), "purpory.db")
+	var output, errorOutput bytes.Buffer
+
+	// Zero registered projects: model status & model select succeed.
+	if code := Run([]string{"--db", database, "model", "status"}, strings.NewReader(""), &output, &errorOutput); code != 0 {
+		t.Fatalf("model status with 0 projects failed: %s", errorOutput.String())
+	}
+	output.Reset()
+	errorOutput.Reset()
+	if code := Run([]string{"--db", database, "model", "select", "embedding", "openai", "text-embedding-3-small"}, strings.NewReader(""), &output, &errorOutput); code != 0 {
+		t.Fatalf("model select with 0 projects failed: %s", errorOutput.String())
+	}
+
+	// Two registered projects without a default: model commands still succeed.
+	for _, id := range []string{"alpha", "beta"} {
+		output.Reset()
+		errorOutput.Reset()
+		if code := Run([]string{"--db", database, "project", "add", id}, strings.NewReader(""), &output, &errorOutput); code != 0 {
+			t.Fatalf("project add %s failed: %s", id, errorOutput.String())
+		}
+	}
+	output.Reset()
+	errorOutput.Reset()
+	if code := Run([]string{"--db", database, "model", "status"}, strings.NewReader(""), &output, &errorOutput); code != 0 {
+		t.Fatalf("model status with 2 projects (no default) failed: %s", errorOutput.String())
+	}
+	output.Reset()
+	errorOutput.Reset()
+	if code := Run([]string{"--db", database, "model", "select", "embedding", "ollama", "nomic-embed-text"}, strings.NewReader(""), &output, &errorOutput); code != 0 {
+		t.Fatalf("model select with 2 projects (no default) failed: %s", errorOutput.String())
+	}
+}
+
+func TestCLIRejectsMutuallyExclusiveFlagsAndKeepsStdoutClean(t *testing.T) {
+	database := filepath.Join(t.TempDir(), "purpory.db")
+	service := openCLIService(t, database, "demo")
+	ctx := context.Background()
+
+	// Invalid flag must not write usage text to stdout.
+	var output, errorOutput bytes.Buffer
+	if code := Run([]string{"--db", database, "query", "--unknown-flag", "test"}, strings.NewReader(""), &output, &errorOutput); code == 0 {
+		t.Fatal("unknown flag was accepted")
+	}
+	if output.Len() != 0 || errorOutput.Len() == 0 {
+		t.Fatalf("flag error polluted stdout: stdout=%q stderr=%q", output.String(), errorOutput.String())
+	}
+
+	// Mutually exclusive flag combinations must be rejected.
+	for _, args := range [][]string{
+		{"remember", "--list", "--delete"},
+		{"remember", "--list", "--confirm"},
+		{"remember", "--list", "--batch", "-"},
+		{"remember", "--history", "a.b", "--delete"},
+		{"remember", "--history", "a.b", "--confirm"},
+		{"remember", "--history", "a.b", "--batch", "-"},
+		{"link", "--list", "--relation", "supports"},
+		{"link", "--list", "--delete", "a.b", "c.d"},
+	} {
+		output.Reset()
+		if err := runCLI(ctx, service, args, strings.NewReader("[]"), &output); err == nil {
+			t.Fatalf("mutually exclusive flags accepted: %v", args)
+		}
+		if output.Len() != 0 {
+			t.Fatalf("failed command polluted stdout for %v: %q", args, output.String())
+		}
+	}
+}

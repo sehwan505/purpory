@@ -38,7 +38,7 @@ func runProjectCommand(ctx context.Context, config launch.Config, arguments []st
 		return writeJSON(output, removed, err)
 	case "add":
 		flags := flag.NewFlagSet("project add", flag.ContinueOnError)
-		flags.SetOutput(output)
+		flags.SetOutput(io.Discard)
 		name := flags.String("name", "", "project display name")
 		description := flags.String("desc", "", "optional project description")
 		if err := parseFlags(flags, arguments[1:]); err != nil {

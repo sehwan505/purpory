@@ -204,10 +204,21 @@ func TestUpgradeFrom027To028MigratesMemoryLinksRelaxesConstraintAndBuildsFTS(t *
 	}
 	defer upgraded.Close()
 
-	// Existing durable memory-to-memory edge was migrated into memory_links.
+	// Existing durable memory-to-memory edge was migrated into memory_links and removed from edges.
 	links, err := upgraded.Links(ctx, "demo", "decision.storage")
 	if err != nil || len(links) != 1 || links[0].ToKey != "note.backup" || links[0].Relation != "depends_on" {
 		t.Fatalf("memory link not migrated: %#v %v", links, err)
+	}
+	var remainingDurableEdges int
+	if err := upgraded.db.QueryRowContext(ctx, `SELECT count(*) FROM edges WHERE project_id = 'demo' AND owner = 'durable' AND state = 'active'`).Scan(&remainingDurableEdges); err != nil || remainingDurableEdges != 0 {
+		t.Fatalf("migrated durable edge remained in edges table: %d %v", remainingDurableEdges, err)
+	}
+	// Deleting the migrated link leaves zero active links or residual edges.
+	if deleted, err := upgraded.DeleteLink(ctx, "demo", "decision.storage", "note.backup", ""); err != nil || !deleted {
+		t.Fatalf("failed to delete migrated link: %v %v", deleted, err)
+	}
+	if _, graphEdges, err := upgraded.Graph(ctx, "demo"); err != nil || len(graphEdges) != 0 {
+		t.Fatalf("residual edges remained after unlinking migrated edge: %#v %v", graphEdges, err)
 	}
 	// Existing memory is searchable via FTS5 immediately after migration.
 	ids, err := upgraded.SearchFTS(ctx, "demo", "SQLite", 5)

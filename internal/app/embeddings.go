@@ -233,7 +233,10 @@ func embeddingIdentity(selected ModelSelection) string {
 	return fmt.Sprintf("%s/%s#%d", selected.Provider, selected.Model, selected.Dimensions)
 }
 
-func pprSeeds(semantic []semanticMatch, exact []string) map[string]float64 {
+func pprSeeds(semantic []semanticMatch, exact, fts []string, seedLimit int) map[string]float64 {
+	if seedLimit < 16 {
+		seedLimit = 16
+	}
 	result := map[string]float64{}
 	if len(semantic) > 0 {
 		maximum := semantic[0].score
@@ -247,13 +250,25 @@ func pprSeeds(semantic []semanticMatch, exact []string) map[string]float64 {
 			result[match.node.ID] += weights[index] / total
 		}
 	}
-	if len(exact) > 16 {
-		exact = exact[:16]
-	}
-	for _, id := range exact {
-		result[id] += 1 / float64(len(exact))
-	}
+	addRankedSeeds(result, exact, seedLimit, 1.0)
+	addRankedSeeds(result, fts, seedLimit, 1.0)
 	return result
+}
+
+func addRankedSeeds(destination map[string]float64, ids []string, limit int, scale float64) {
+	if len(ids) == 0 {
+		return
+	}
+	if len(ids) > limit {
+		ids = ids[:limit]
+	}
+	var total float64
+	for index := range ids {
+		total += 1 / float64(index+1)
+	}
+	for index, id := range ids {
+		destination[id] += scale * (1 / float64(index+1)) / total
+	}
 }
 
 func embeddingCandidates(nodes []graph.Node) []embeddingCandidate {

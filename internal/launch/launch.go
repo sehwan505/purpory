@@ -3,6 +3,7 @@ package launch
 
 import (
 	"fmt"
+	"strings"
 
 	"github.com/sehwan505/purpory/internal/store"
 )
@@ -13,6 +14,8 @@ type Config struct {
 	Args      []string
 }
 
+// Parse extracts leading global flags (--db, --project) before the first
+// subcommand or `--`, leaving subcommand arguments and values untouched.
 func Parse(arguments []string) (Config, error) {
 	database, err := store.DefaultPath()
 	if err != nil {
@@ -21,19 +24,29 @@ func Parse(arguments []string) (Config, error) {
 	config := Config{DBPath: database}
 	for index := 0; index < len(arguments); index++ {
 		argument := arguments[index]
-		if argument != "--db" && argument != "--project" {
-			config.Args = append(config.Args, argument)
-			continue
-		}
-		if index+1 >= len(arguments) {
-			return Config{}, fmt.Errorf("%s requires a value", argument)
-		}
-		index++
-		switch argument {
-		case "--db":
+		switch {
+		case argument == "--":
+			config.Args = append(config.Args, arguments[index+1:]...)
+			return config, nil
+		case argument == "--db":
+			if index+1 >= len(arguments) {
+				return Config{}, fmt.Errorf("%s requires a value", argument)
+			}
+			index++
 			config.DBPath = arguments[index]
-		case "--project":
+		case strings.HasPrefix(argument, "--db="):
+			config.DBPath = strings.TrimPrefix(argument, "--db=")
+		case argument == "--project":
+			if index+1 >= len(arguments) {
+				return Config{}, fmt.Errorf("%s requires a value", argument)
+			}
+			index++
 			config.ProjectID = arguments[index]
+		case strings.HasPrefix(argument, "--project="):
+			config.ProjectID = strings.TrimPrefix(argument, "--project=")
+		default:
+			config.Args = append(config.Args, arguments[index:]...)
+			return config, nil
 		}
 	}
 	return config, nil

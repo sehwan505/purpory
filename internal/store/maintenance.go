@@ -7,6 +7,7 @@ import (
 
 type MaintenanceResult struct {
 	OrphanEmbeddings     int64 `json:"orphanEmbeddings"`
+	OrphanFTSEntries     int64 `json:"orphanFtsEntries"`
 	PrunedMemoryVersions int64 `json:"prunedMemoryVersions"`
 	BytesBefore          int64 `json:"bytesBefore"`
 	BytesAfter           int64 `json:"bytesAfter"`
@@ -44,6 +45,16 @@ func (s *Store) Maintain(ctx context.Context, keep int) (MaintenanceResult, erro
 		WHERE NOT EXISTS (
 			SELECT 1 FROM nodes
 			WHERE nodes.project_id = embeddings.project_id AND nodes.id = embeddings.node_id
+		)
+	`)
+	if err != nil {
+		return MaintenanceResult{}, err
+	}
+	result.OrphanFTSEntries, err = remove("orphan fts entries", `
+		DELETE FROM search_fts
+		WHERE NOT EXISTS (
+			SELECT 1 FROM nodes
+			WHERE nodes.project_id = search_fts.project_id AND nodes.id = search_fts.node_id
 		)
 	`)
 	if err != nil {
