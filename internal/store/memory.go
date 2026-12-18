@@ -134,16 +134,8 @@ func (s *Store) UpdateMemoryMetadata(ctx context.Context, projectID, key string,
 	if nextPinned == currentPinned && nextStatus == currentStatus {
 		return SaveResult{Action: "unchanged"}, nil
 	}
-	nextSeq, err := nextUpdatedSeq(ctx, tx, projectID)
-	if err != nil {
-		return SaveResult{}, err
-	}
 	bumpTimestamp := nextStatus == memory.StatusVerified && currentStatus != memory.StatusVerified
-	if _, err := tx.ExecContext(ctx, `
-		UPDATE memories
-		SET pinned = ?, status = ?, updated_at = CASE WHEN ? THEN unixepoch() ELSE updated_at END, updated_seq = ?
-		WHERE project_id = ? AND key = ?
-	`, boolToInt(nextPinned), nextStatus, boolToInt(bumpTimestamp), nextSeq, projectID, key); err != nil {
+	if err := updateMemoryMetadataRow(ctx, tx, projectID, key, nextPinned, nextStatus, bumpTimestamp); err != nil {
 		return SaveResult{}, fmt.Errorf("update memory: %w", err)
 	}
 	if err := tx.Commit(); err != nil {
@@ -155,6 +147,27 @@ func (s *Store) UpdateMemoryMetadata(ctx context.Context, projectID, key string,
 type databaseRunner interface {
 	ExecContext(context.Context, string, ...any) (sql.Result, error)
 	QueryRowContext(context.Context, string, ...any) *sql.Row
+}
+
+func updateMemoryMetadataRow(ctx context.Context, database databaseRunner, projectID, key string, pinned bool, status memory.Status, bumpTimestamp bool) error {
+	if bumpTimestamp {
+		nextSeq, err := nextUpdatedSeq(ctx, database, projectID)
+		if err != nil {
+			return err
+		}
+		_, err = database.ExecContext(ctx, `
+			UPDATE memories
+			SET pinned = ?, status = ?, updated_at = unixepoch(), updated_seq = ?
+			WHERE project_id = ? AND key = ?
+		`, boolToInt(pinned), status, nextSeq, projectID, key)
+		return err
+	}
+	_, err := database.ExecContext(ctx, `
+		UPDATE memories
+		SET pinned = ?, status = ?
+		WHERE project_id = ? AND key = ?
+	`, boolToInt(pinned), status, projectID, key)
+	return err
 }
 
 func saveMemory(ctx context.Context, database databaseRunner, value memory.Memory, opts SaveOptions) (SaveResult, error) {
@@ -223,16 +236,8 @@ func saveMemory(ctx context.Context, database databaseRunner, value memory.Memor
 			if nextPinned == currentPinned && nextStatus == currentStatus {
 				return SaveResult{Action: "unchanged"}, nil
 			}
-			nextSeq, err := nextUpdatedSeq(ctx, database, value.ProjectID)
-			if err != nil {
-				return SaveResult{}, err
-			}
 			bumpTimestamp := nextStatus == memory.StatusVerified && currentStatus != memory.StatusVerified
-			if _, err := database.ExecContext(ctx, `
-				UPDATE memories
-				SET pinned = ?, status = ?, updated_at = CASE WHEN ? THEN unixepoch() ELSE updated_at END, updated_seq = ?
-				WHERE project_id = ? AND key = ?
-			`, boolToInt(nextPinned), nextStatus, boolToInt(bumpTimestamp), nextSeq, value.ProjectID, value.Key); err != nil {
+			if err := updateMemoryMetadataRow(ctx, database, value.ProjectID, value.Key, nextPinned, nextStatus, bumpTimestamp); err != nil {
 				return SaveResult{}, fmt.Errorf("save memory: update metadata: %w", err)
 			}
 			return SaveResult{Action: "updated"}, nil

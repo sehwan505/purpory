@@ -426,3 +426,89 @@ func TestSupersedesExistenceAndDraftReplacementProtection(t *testing.T) {
 		t.Fatalf("verified supersededBy missing: %#v", afterRes.Matches[1])
 	}
 }
+
+func TestDependsOnIgnoresNonTimestampMetadataMutations(t *testing.T) {
+	ctx := context.Background()
+	service := openTestService(t, filepath.Join(t.TempDir(), "dep-metadata.db"), "demo")
+
+	depVal := "Prerequisite assumption B."
+	targetVal := "Derived conclusion A."
+	if _, err := service.RememberWithOptions(ctx, "dep.b", memory.Note, &depVal, nil, RememberOptions{Verified: true}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := service.RememberWithOptions(ctx, "derived.a", memory.Decision, &targetVal, nil, RememberOptions{Verified: true}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := service.Link(ctx, "derived.a", "dep.b", memory.RelationDependsOn); err != nil {
+		t.Fatal(err)
+	}
+
+	// Pinning prerequisite B alone must NOT trigger prerequisiteUpdated on A.
+	if _, err := service.RememberWithOptions(ctx, "dep.b", "", nil, nil, RememberOptions{Pin: true}); err != nil {
+		t.Fatal(err)
+	}
+	got, err := service.Get(ctx, "derived.a")
+	if err != nil || got.PrerequisiteUpdated {
+		t.Fatalf("pinning B falsely marked A stale: %#v %v", got, err)
+	}
+
+	// Updating B's content marks A as stale.
+	depVal2 := "Updated prerequisite assumption B."
+	if _, err := service.RememberWithOptions(ctx, "dep.b", memory.Note, &depVal2, nil, RememberOptions{Verified: true, Force: true}); err != nil {
+		t.Fatal(err)
+	}
+	got, err = service.Get(ctx, "derived.a")
+	if err != nil || !got.PrerequisiteUpdated || len(got.StaleDependencies) != 1 || got.StaleDependencies[0] != "dep.b" {
+		t.Fatalf("updating B did not mark A stale: %#v %v", got, err)
+	}
+
+	// Metadata-only changes on A (--pin, --unpin --force, --draft --force, and same-content --pin) must NOT clear staleness.
+	if _, err := service.RememberWithOptions(ctx, "derived.a", "", nil, nil, RememberOptions{Pin: true}); err != nil {
+		t.Fatal(err)
+	}
+	if got, err = service.Get(ctx, "derived.a"); err != nil || !got.PrerequisiteUpdated {
+		t.Fatalf("--pin on A prematurely cleared prerequisiteUpdated: %#v %v", got, err)
+	}
+	if _, err := service.RememberWithOptions(ctx, "derived.a", "", nil, nil, RememberOptions{Unpin: true, Force: true}); err != nil {
+		t.Fatal(err)
+	}
+	if got, err = service.Get(ctx, "derived.a"); err != nil || !got.PrerequisiteUpdated {
+		t.Fatalf("--unpin on A prematurely cleared prerequisiteUpdated: %#v %v", got, err)
+	}
+	if _, err := service.RememberWithOptions(ctx, "derived.a", "", nil, nil, RememberOptions{Draft: true, Force: true}); err != nil {
+		t.Fatal(err)
+	}
+	if got, err = service.Get(ctx, "derived.a"); err != nil || !got.PrerequisiteUpdated {
+		t.Fatalf("--draft on A prematurely cleared prerequisiteUpdated: %#v %v", got, err)
+	}
+	if _, err := service.RememberWithOptions(ctx, "derived.a", memory.Decision, &targetVal, nil, RememberOptions{Pin: true}); err != nil {
+		t.Fatal(err)
+	}
+	if got, err = service.Get(ctx, "derived.a"); err != nil || !got.PrerequisiteUpdated {
+		t.Fatalf("same-content --pin on A prematurely cleared prerequisiteUpdated: %#v %v", got, err)
+	}
+
+	// Confirming A clears staleness.
+	if ok, err := service.ConfirmMemory(ctx, "derived.a"); err != nil || !ok {
+		t.Fatalf("confirm A failed: %v %v", ok, err)
+	}
+	if got, err = service.Get(ctx, "derived.a"); err != nil || got.PrerequisiteUpdated {
+		t.Fatalf("confirm on A did not clear prerequisiteUpdated: %#v %v", got, err)
+	}
+
+	// Updating B again marks A stale, and updating A's content clears staleness.
+	depVal3 := "Third revision of prerequisite B."
+	if _, err := service.RememberWithOptions(ctx, "dep.b", memory.Note, &depVal3, nil, RememberOptions{Verified: true, Force: true}); err != nil {
+		t.Fatal(err)
+	}
+	if got, err = service.Get(ctx, "derived.a"); err != nil || !got.PrerequisiteUpdated {
+		t.Fatalf("second B update did not mark A stale: %#v %v", got, err)
+	}
+	targetVal2 := "Revised conclusion A after B revision."
+	if _, err := service.RememberWithOptions(ctx, "derived.a", memory.Decision, &targetVal2, nil, RememberOptions{Verified: true, Force: true}); err != nil {
+		t.Fatal(err)
+	}
+	if got, err = service.Get(ctx, "derived.a"); err != nil || got.PrerequisiteUpdated {
+		t.Fatalf("content update on A did not clear prerequisiteUpdated: %#v %v", got, err)
+	}
+}
