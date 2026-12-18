@@ -102,31 +102,14 @@ func TestProjectResolveAndExpectedProject(t *testing.T) {
 	}
 }
 
-func TestIntegrationDoesNotRequireRegisteredProject(t *testing.T) {
-	directory := t.TempDir()
-	t.Setenv("CODEX_HOME", directory)
-	var output, errorOutput bytes.Buffer
-	code := Run([]string{"--root", t.TempDir(), "--db", filepath.Join(t.TempDir(), "purpory.db"), "integration", "codex", "install"}, strings.NewReader(""), &output, &errorOutput)
-	if code != 0 || strings.TrimSpace(output.String()) != "installed" {
-		t.Fatalf("integration install failed: stdout=%q stderr=%q", output.String(), errorOutput.String())
-	}
-	if _, err := os.Stat(filepath.Join(directory, "AGENTS.md")); err != nil {
-		t.Fatalf("global AGENTS.md missing: %v", err)
-	}
-	if _, err := os.Stat(filepath.Join(directory, "hooks.json")); !os.IsNotExist(err) {
-		t.Fatalf("unexpected hooks.json created: %v", err)
-	}
-}
-
-func TestSetupMakesProjectAndAgentReady(t *testing.T) {
+func TestSetupMakesProjectReady(t *testing.T) {
 	root := t.TempDir()
 	database := filepath.Join(t.TempDir(), "purpory.db")
 	if err := os.WriteFile(filepath.Join(root, "README.md"), []byte("# Demo\nProject evidence.\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	t.Setenv("CODEX_HOME", t.TempDir())
 	var output, errorOutput bytes.Buffer
-	code := Run([]string{"--db", database, "setup", "--agent", "codex", root}, strings.NewReader(""), &output, &errorOutput)
+	code := Run([]string{"--db", database, "setup", root}, strings.NewReader(""), &output, &errorOutput)
 	if code != 0 || !strings.Contains(output.String(), "Purpory is ready.") || !strings.Contains(output.String(), "Indexed: 1 materials") {
 		t.Fatalf("setup failed: stdout=%q stderr=%q", output.String(), errorOutput.String())
 	}
@@ -139,5 +122,5 @@ func TestSetupMakesProjectAndAgentReady(t *testing.T) {
 	if err != nil || len(result.Matches) == 0 {
 		t.Fatalf("setup did not make project searchable: %#v %v", result, err)
 	}
-	t.Log("onboarding delivery: 1 setup command replaces project add + update + integration install")
+	t.Log("onboarding delivery: 1 setup command replaces project add + update")
 }

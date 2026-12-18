@@ -8,7 +8,6 @@ import (
 	"strings"
 
 	product "github.com/sehwan505/purpory/internal/app"
-	"github.com/sehwan505/purpory/internal/integration"
 	"github.com/sehwan505/purpory/internal/launch"
 	"github.com/sehwan505/purpory/internal/project"
 )
@@ -45,13 +44,6 @@ func Run(arguments []string, input io.Reader, output, errorOutput io.Writer) int
 		}
 		return 0
 	}
-	if len(config.Args) > 0 && config.Args[0] == "integration" {
-		if err := runIntegrationCommand(config.Args[1:], output); err != nil {
-			fmt.Fprintf(errorOutput, "purpory: %v\n", err)
-			return 1
-		}
-		return 0
-	}
 	if len(config.Args) > 0 && config.Args[0] == "maintenance" {
 		if len(config.Args) != 1 {
 			fmt.Fprintln(errorOutput, "purpory: maintenance accepts no arguments")
@@ -68,7 +60,7 @@ func Run(arguments []string, input io.Reader, output, errorOutput io.Writer) int
 		return 0
 	}
 	if len(config.Args) >= 2 && config.Args[0] == "model" && config.Args[1] == "provider" {
-		service, err := product.OpenDesktop(context.Background(), config.DBPath, config.ProjectID)
+		service, err := product.OpenGlobal(context.Background(), config.DBPath)
 		if err != nil {
 			fmt.Fprintf(errorOutput, "purpory: %v\n", err)
 			return 1
@@ -117,25 +109,4 @@ func validateExpectedProject(config launch.Config) error {
 	default:
 		return errors.New("--expect-project supports only remember, query, and explain")
 	}
-}
-
-func runIntegrationCommand(arguments []string, output io.Writer) error {
-	if len(arguments) != 2 {
-		return errors.New("integration requires agent and install or uninstall")
-	}
-	var result string
-	var err error
-	switch arguments[1] {
-	case "install":
-		result, err = integration.Install(arguments[0])
-	case "uninstall":
-		result, err = integration.Uninstall(arguments[0])
-	default:
-		return errors.New("integration requires install or uninstall")
-	}
-	if err != nil {
-		return err
-	}
-	_, err = fmt.Fprintln(output, result)
-	return err
 }

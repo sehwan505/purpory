@@ -1,9 +1,9 @@
 # Purpory
 
-Purpory is a local project-context engine with separate Go CLI and Wails desktop
-applications. It discovers a project's Materials, preserves authored knowledge,
-and prepares the right context for the current task. Source code is one Material,
-not a product boundary. The preserved Python implementation lives at `../purpory-python` as
+Purpory is a standalone local project-context CLI written in Go. It discovers a
+project's Materials, preserves authored knowledge, and prepares the right
+context for the current task. Source code is one Material, not a product
+boundary. The preserved Python implementation lives at `../purpory-python` as
 the migration reference.
 
 The rewrite follows three rules, in this order:
@@ -17,17 +17,10 @@ and [migration scope](docs/MIGRATION.md) before adding code.
 
 ## Install
 
-Install both the CLI and desktop app on macOS or Linux:
+Install the CLI on macOS or Linux:
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/sehwan505/purpory/main/install.sh | sh
-```
-
-Install only one front end by adding `cli` or `app`:
-
-```sh
-curl -fsSL https://raw.githubusercontent.com/sehwan505/purpory/main/install.sh | sh -s -- cli
-curl -fsSL https://raw.githubusercontent.com/sehwan505/purpory/main/install.sh | sh -s -- app
 ```
 
 On Windows, download and run the PowerShell installer:
@@ -35,49 +28,38 @@ On Windows, download and run the PowerShell installer:
 ```powershell
 $installer = "$env:TEMP\purpory-install.ps1"
 Invoke-WebRequest https://raw.githubusercontent.com/sehwan505/purpory/main/install.ps1 -OutFile $installer
-powershell -ExecutionPolicy Bypass -File $installer -Component all
+powershell -ExecutionPolicy Bypass -File $installer
 ```
 
-Use `cli` or `app` instead of `all` for an individual Windows installation.
 Downloaded release assets are verified against the release SHA-256 checksums.
-The CLI goes in the user-local binary directory and the app goes in the user's
-Applications directory, so installation does not require administrator access.
+The CLI goes in the user-local binary directory, so installation does not
+require administrator access.
 
 To build and install from this source checkout:
 
 ```sh
-make install       # CLI and app
-make install-cli
-make install-app
+make install
 ```
 
-Windows source builds use `./install.ps1 -Component all -Local`. Remove a local
-installation with `make uninstall` or `./install.ps1 -Component all -Uninstall`.
-Uninstalling executables deliberately keeps project data in `~/.purpory`.
+Windows source builds use `./install.ps1 -Local`. Remove a local installation
+with `make uninstall` or `./install.ps1 -Uninstall`. Uninstalling executables
+deliberately keeps project data in `~/.purpory`.
 
-You can also choose an individual artifact from the latest GitHub release:
+You can also download `purpory-cli-*` from the latest GitHub release and place
+the `purpory` executable on your `PATH`.
 
-- `purpory-cli-*`: standalone `purpory` executable for `PATH`.
-- `purpory-desktop-*`: extract and open the desktop application.
-
-Both are independent front ends over the same `~/.purpory/purpory.db` data.
-
-Set up the current project and connect Codex in one command:
+Set up and index the current project in one command:
 
 ```sh
-purpory setup --agent codex .
+purpory setup .
 ```
 
-Use `--agent claude` for Claude Code. Setup registers and indexes the project,
-then installs the selected Agent's guidance and curation skill. No model is
-required for the first run.
+No model is required for the first run.
 
-Source installation requires Go 1.25+, Node 22+, and Wails v2.13.0:
+Source builds require Go 1.25+:
 
 ```sh
-go install github.com/wailsapp/wails/v2/cmd/wails@v2.13.0
 go build -o build/purpory ./cmd/purpory
-wails build
 ```
 
 The standalone CLI provides automation-friendly commands:
@@ -108,52 +90,25 @@ purpory model select embedding openai text-embedding-3-small
 purpory embed                              # fill every missing intent/knowledge embedding
 purpory embed 100                          # optionally bound one backfill run
 purpory maintenance                        # prune bounded history/orphan vectors and VACUUM SQLite
-purpory integration codex install
-purpory integration claude install
 ```
-
-Hermes Agent uses its official Python memory-provider entry point. The adapter
-still calls the standalone Go CLI; Python does not enter Purpory's core:
-
-```sh
-python -m pip install ./integrations/hermes
-hermes config set memory.provider purpory
-```
-
-Run Hermes from a registered Project, or set `PURPORY_ROOT` when the Hermes
-process starts elsewhere. Session end records the Session status only.
-Transcripts are never read or queued.
-See [the Hermes adapter](integrations/hermes/README.md).
-
-Agent-driven graph changes use the explicitly invoked `purpory-curate` skill.
-For example, use `$purpory-curate connect the cache policy to its implementation`
-in Codex or `/purpory-curate connect the cache policy to its implementation` in
-Claude Code. The skill controls exploration mode and leaves successful changes
-rollbackable; invoke it with `checkpoint` or `rollback` to resolve the pending
-baseline.
 
 Register a Project once with `project add` before using project-scoped commands.
 Ordinary CLI commands resolve the working directory against registered Projects
 and never create one implicitly.
 `project resolve` performs that lookup through a read-only database connection.
-`--expect-project` verifies automatic resolution before `knowledge`, `remember`,
+`--expect-project` verifies automatic resolution before `remember`,
 `query`, or `explain`; it cannot be combined with `--project` or
 `PURPORY_PROJECT_ID` and does not refresh workspace assignments.
 `project remove` only unregisters a Project; its stored history is preserved and
 becomes available again if the same ID is registered later.
 
-The integration commands run without a registered Project and install once in
-the user's global Codex or Claude configuration. They preserve existing agent
-configuration while installing Purpory guidance and the `purpory-curate` skill.
-Memories and durable links change through explicit
-writes. Git repositories are observed as one
-Resource with all local worktrees represented as Views; indexing honors Git's
-standard ignore rules. Non-Git folders use the same workspace model.
+Memories and durable links change through explicit writes. Git repositories are
+observed as one Resource with all local worktrees represented as Views; indexing
+honors Git's standard ignore rules. Non-Git folders use the same workspace model.
 
 `purpory update` discovers all local Materials, fingerprints them, extracts only
 new or changed inputs, resolves project-wide relationships, and publishes the
-new knowledge snapshot atomically. The desktop reads committed state when opened
-or focused and only runs an update when the user explicitly requests one.
+new knowledge snapshot atomically.
 
 Run `purpory maintenance` periodically after updates. It preserves each memory's
 original version plus its 99 newest revisions and any revision referenced by a
@@ -168,8 +123,8 @@ greetings return `skip`; there is no model classification or generated question.
 With a fixed project snapshot, session state, and embedding response, retrieval
 is deterministic.
 
-Configure an OpenAI-compatible API in Global Settings, or from the CLI without
-putting its secret in shell history:
+Configure an OpenAI-compatible API from the CLI without putting its secret in
+shell history:
 
 ```sh
 printf '%s\n' "$OPENAI_API_KEY" | purpory model provider configure openai \

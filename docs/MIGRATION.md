@@ -5,14 +5,11 @@ Reference implementation: `../purpory-python` at upstream `main`.
 ## Keep
 
 - standalone CLI workflows: `remember`, memory review and atomic batch edits, `prepare`, `query`, `embed`, `explain`, `path`,
-  `update`, and model lifecycle management; plus the separate desktop dashboard
+  `update`, and model lifecycle management
 - working-directory project selection and the Project → Resource → View → Session
   model, with Projects created only through explicit registration
 - SQLite persistence, audit history, domain-neutral Material ingestion,
-  structural knowledge extraction, Codex and Claude guidance installation, and
-  optional Ollama and OpenAI-compatible embeddings
-- the existing React dashboard's useful workflows, redesigned as a native-feeling
-  Wails application
+  structural knowledge extraction, and optional Ollama and OpenAI-compatible embeddings
 
 ## Deliberately removed
 

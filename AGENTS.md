@@ -14,8 +14,7 @@ decisions, conversations, media, external references, and future inputs.
   domain-neutral. Code-specific concepts belong only in source-code adapters.
 - Never make source code, a programming language, Git, or a code graph a required
   assumption for storing, relating, querying, or preparing project context.
-- Keep the standalone CLI and Wails desktop independently installable. Shared
-  product behavior belongs in `internal/app`, not either entry point.
+- Shared product behavior belongs in `internal/app`, not the CLI entry point.
 - `update` owns observed Material knowledge only. It must never delete or rewrite
   durable Intent ↔ Material/Knowledge links; missing targets remain reconnectable.
 - Never infer durable memory from transcripts; durable memory and graph changes

@@ -10,7 +10,7 @@ formatting and basic correctness; reviewers should focus on behavior and names.
   when a second implementation or a useful test seam exists.
 - Keep interfaces focused, normally one to three methods. Accept interfaces and
   return concrete types.
-- Keep domain behavior independent of Wails, HTTP, SQLite, and model providers.
+- Keep domain behavior independent of CLI transport, HTTP, SQLite, and model providers.
 - Keep dependency construction in `main`; do not use service locators, global
   mutable state, factories, or dependency-injection frameworks.
 - Prefer synchronous code. The owner of a goroutine must also own cancellation
@@ -76,20 +76,11 @@ formatting and basic correctness; reviewers should focus on behavior and names.
 - Network clients set timeouts, honor context cancellation, bound response sizes,
   and return actionable errors.
 
-## Frontend
-
-- TypeScript is strict. Do not use `any` or duplicate Go-generated binding types.
-- React components use `PascalCase`; hooks start with `use`; other identifiers use
-  `camelCase`.
-- Keep server state in the Go service. Keep transient view state in the component
-  that owns it; add a state library only after native React state proves inadequate.
-- Use semantic HTML, keyboard operation, visible focus, and labelled controls.
-
 ## Verification
 
 - A behavior change includes the smallest test that would catch its regression.
 - Prefer table-driven tests only when several cases share meaningful setup.
 - Tests must not require the network, the user's home directory, or a running
   Ollama instance unless explicitly marked as integration tests.
-- Required before merge: `go fmt ./...`, `go vet ./...`, `go test ./...`, frontend
-  type-check/build, and a Wails production build on each target OS.
+- Required before merge: `go fmt ./...`, `go vet ./...`, `go test ./...`, and
+  `go build ./cmd/purpory`.

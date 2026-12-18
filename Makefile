@@ -1,16 +1,10 @@
-.PHONY: install install-cli install-app product-eval uninstall
+.PHONY: install product-eval uninstall
 
 install:
-	./install.sh all --local
-
-install-cli:
-	./install.sh cli --local
-
-install-app:
-	./install.sh app --local
+	./install.sh --local
 
 product-eval:
-	go test ./internal/cli -run 'Test(SetupMakesProjectAndAgentReady|ExplorationCLIIsBoundedAndProgressive|ProgressiveRenderersDoNotLoadConnectedContent)' -v
+	go test ./internal/cli -run 'Test(SetupMakesProjectReady|ExplorationCLIIsBoundedAndProgressive|ProgressiveRenderersDoNotLoadConnectedContent)' -v
 
 uninstall:
-	./install.sh all --uninstall
+	./install.sh --uninstall

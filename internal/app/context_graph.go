@@ -104,62 +104,6 @@ func (g contextGraph) seeds(query string) []string {
 	return result
 }
 
-func (g contextGraph) neighborhood(seeds []string, depth, limit int) ([]graph.Node, []graph.Edge) {
-	if len(seeds) == 0 || limit <= 0 {
-		return nil, nil
-	}
-	adjacent := map[string][]string{}
-	for _, edge := range g.edges {
-		adjacent[edge.SourceID] = append(adjacent[edge.SourceID], edge.TargetID)
-		adjacent[edge.TargetID] = append(adjacent[edge.TargetID], edge.SourceID)
-	}
-	selected := map[string]bool{}
-	var ordered []string
-	add := func(id string) {
-		if !selected[id] && len(ordered) < limit {
-			selected[id] = true
-			ordered = append(ordered, id)
-		}
-	}
-	// Interleave intent anchors with their evidence so small graph views stay meaningful.
-	for _, seed := range seeds {
-		add(seed)
-		for _, neighbor := range adjacent[seed] {
-			add(neighbor)
-		}
-	}
-	frontier := append([]string(nil), ordered...)
-	for level := 1; level < depth && len(frontier) > 0 && len(ordered) < limit; level++ {
-		var next []string
-		for _, id := range frontier {
-			for _, neighbor := range adjacent[id] {
-				if !selected[neighbor] {
-					add(neighbor)
-					next = append(next, neighbor)
-				}
-			}
-		}
-		frontier = next
-	}
-	byID := map[string]graph.Node{}
-	for _, node := range g.nodes {
-		byID[node.ID] = node
-	}
-	nodes := make([]graph.Node, 0, len(ordered))
-	for _, id := range ordered {
-		if node, found := byID[id]; found {
-			nodes = append(nodes, node)
-		}
-	}
-	var edges []graph.Edge
-	for _, edge := range g.edges {
-		if selected[edge.SourceID] && selected[edge.TargetID] {
-			edges = append(edges, edge)
-		}
-	}
-	return nodes, edges
-}
-
 func (g contextGraph) explanation(node graph.Node) graph.Explanation {
 	byID := map[string]graph.Node{}
 	for _, candidate := range g.nodes {

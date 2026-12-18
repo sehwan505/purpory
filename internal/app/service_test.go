@@ -76,109 +76,6 @@ func TestOpenResolvesRegisteredProjectFromChildDirectory(t *testing.T) {
 	}
 }
 
-func TestSelectProjectSwitchesWorkspaceWithoutMixingProjectData(t *testing.T) {
-	ctx := context.Background()
-	firstRoot := t.TempDir()
-	secondRoot := t.TempDir()
-	database := filepath.Join(t.TempDir(), "purpory.db")
-	if _, err := RegisterProject(ctx, firstRoot, database, "first", "First"); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := RegisterProject(ctx, secondRoot, database, "second", "Second"); err != nil {
-		t.Fatal(err)
-	}
-	service, err := Open(ctx, firstRoot, database, "first")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer service.Close()
-	value := "first project only"
-	if _, err := service.Remember(ctx, "intent.first", memory.Decision, &value, nil); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := service.SelectModel(ctx, "embedding", "global-embed"); err != nil {
-		t.Fatal(err)
-	}
-	projects, err := service.Projects(ctx)
-	if err != nil || len(projects) != 2 {
-		t.Fatalf("registered projects missing: %#v %v", projects, err)
-	}
-	resolvedSecond, err := filepath.EvalSymlinks(secondRoot)
-	if err != nil {
-		t.Fatal(err)
-	}
-	status, err := service.SelectProject(ctx, "second")
-	if err != nil || status.Project.ID != "second" || status.Project.Root != resolvedSecond {
-		t.Fatalf("project did not switch: %#v %v", status, err)
-	}
-	workspace, err := service.Workspace(ctx)
-	if err != nil || workspace.Project.ID != "second" {
-		t.Fatalf("workspace did not follow selection: %#v %v", workspace, err)
-	}
-	memories, err := service.Memories(ctx, "")
-	if err != nil || len(memories) != 0 {
-		t.Fatalf("project memory leaked across selection: %#v %v", memories, err)
-	}
-	models, err := service.ModelState(ctx)
-	if err != nil || models.Models[0].Model != "global-embed" || models.Models[0].Source != "setting" {
-		t.Fatalf("global settings did not survive Project selection: %#v %v", models, err)
-	}
-}
-
-func TestSelectProjectDoesNotRequireAvailableWorkspace(t *testing.T) {
-	ctx := context.Background()
-	firstRoot := t.TempDir()
-	secondRoot := t.TempDir()
-	database := filepath.Join(t.TempDir(), "purpory.db")
-	for id, root := range map[string]string{"first": firstRoot, "second": secondRoot} {
-		if _, err := RegisterProject(ctx, root, database, id, ""); err != nil {
-			t.Fatal(err)
-		}
-	}
-	service, err := Open(ctx, firstRoot, database, "first")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer service.Close()
-	if err := os.Remove(secondRoot); err != nil {
-		t.Fatal(err)
-	}
-	status, err := service.SelectProject(ctx, "second")
-	if err != nil || status.Project.ID != "second" {
-		t.Fatalf("unavailable project did not switch: %#v %v", status, err)
-	}
-	workspace, err := service.Workspace(ctx)
-	if err != nil || workspace.Project.ID != "second" || len(workspace.Resources) != 1 {
-		t.Fatalf("saved workspace was unavailable after switch: %#v %v", workspace, err)
-	}
-}
-
-func TestRemoveSelectedProjectSelectsAnother(t *testing.T) {
-	ctx := context.Background()
-	database := filepath.Join(t.TempDir(), "purpory.db")
-	service, err := OpenDesktop(ctx, database, "")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer service.Close()
-	first, err := service.CreateProject(ctx, "First")
-	if err != nil {
-		t.Fatal(err)
-	}
-	second, err := service.CreateProject(ctx, "Second")
-	if err != nil {
-		t.Fatal(err)
-	}
-	status, err := service.RemoveProject(ctx, second.Project.ID)
-	if err != nil || status.Project.ID != first.Project.ID {
-		t.Fatalf("remove selected project = %#v, %v", status, err)
-	}
-	status, err = service.RemoveProject(ctx, first.Project.ID)
-	if err != nil || status.Project.ID != "" {
-		t.Fatalf("remove last project = %#v, %v", status, err)
-	}
-}
-
 func TestResourceRootSkipsMissingView(t *testing.T) {
 	live := t.TempDir()
 	missing := filepath.Join(t.TempDir(), "missing")
@@ -188,58 +85,6 @@ func TestResourceRootSkipsMissingView(t *testing.T) {
 	}}
 	if got := resourceRoot(resource, missing); got != live {
 		t.Fatalf("resource root = %q, want %q", got, live)
-	}
-}
-
-func TestRootlessProjectUpdatesAssignedResourcesAndResolvesCWD(t *testing.T) {
-	ctx := context.Background()
-	database := filepath.Join(t.TempDir(), "purpory.db")
-	service, err := OpenDesktop(ctx, database, "")
-	if err != nil {
-		t.Fatal(err)
-	}
-	created, err := service.CreateProject(ctx, "Product")
-	if err != nil || created.Project.Root != "" {
-		t.Fatalf("rootless Project was not created: %#v %v", created, err)
-	}
-	roots := []string{t.TempDir(), t.TempDir()}
-	for index, root := range roots {
-		if err := os.WriteFile(filepath.Join(root, "README.md"), []byte("# Repository\ncontent "+string(rune('A'+index))+"\n"), 0o600); err != nil {
-			t.Fatal(err)
-		}
-		workspace, err := (project.Local{}).Observe(ctx, root)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err := service.store.SaveObservations(ctx, workspace.Resources); err != nil {
-			t.Fatal(err)
-		}
-		if err := service.AssignResource(ctx, created.Project.ID, workspace.Resources[0].ID); err != nil {
-			t.Fatal(err)
-		}
-	}
-	result, err := service.Update(ctx)
-	if err != nil || result.MaterialCount != 2 {
-		t.Fatalf("assigned Resources were not updated together: %#v %v", result, err)
-	}
-	materials, err := service.store.Materials(ctx, created.Project.ID)
-	if err != nil || len(materials) != 2 || materials[0].URI == materials[1].URI || !strings.HasPrefix(materials[0].URI, "resource:") || !strings.HasPrefix(materials[1].URI, "resource:") {
-		t.Fatalf("same relative paths collided: %#v %v", materials, err)
-	}
-	if err := service.Close(); err != nil {
-		t.Fatal(err)
-	}
-	resolved, err := Open(ctx, roots[1], database, "")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer resolved.Close()
-	wantRoot, err := filepath.EvalSymlinks(roots[1])
-	if err != nil {
-		t.Fatal(err)
-	}
-	if status := resolved.Status(); status.Project.ID != created.Project.ID || resolved.activeRoot != wantRoot {
-		t.Fatalf("CWD did not resolve the assigned Project: %#v", status)
 	}
 }
 
@@ -261,7 +106,7 @@ func TestWorkspaceObserverKeepsCoreDomainNeutral(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = service.Close() })
-	got, err := service.Workspace(context.Background())
+	got, err := service.store.Workspace(context.Background(), service.project)
 	if err != nil || len(got.Resources) != 1 || got.Resources[0].Provider != "media" || got.Resources[0].Views[0].ID != "shoot" {
 		t.Fatalf("domain observer was not preserved: %#v, %v", got, err)
 	}
@@ -359,14 +204,9 @@ func TestIntentGraphLinksMaterialEvidence(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	contextGraph, err := service.Graph(context.Background(), "intent.release", 20)
-	if err != nil || len(contextGraph.Nodes) < 2 || len(contextGraph.Edges) == 0 || contextGraph.Nodes[0].Kind != "intent" {
-		t.Fatalf("intent graph missing: %#v %v", contextGraph, err)
-	}
-	for _, node := range contextGraph.Nodes {
-		if node.Content != "" {
-			t.Fatalf("graph loaded node content: %#v", node)
-		}
+	graphState, err := service.contextGraph(context.Background())
+	if err != nil || len(graphState.nodes) < 2 || len(graphState.edges) == 0 || graphState.nodes[0].Kind != "intent" {
+		t.Fatalf("intent graph missing: %#v %v", graphState, err)
 	}
 	explanation, err := service.Explain(context.Background(), "intent.release")
 	if err != nil || explanation.Memory == nil || explanation.Graph == nil || explanation.Graph.Node.Content != value || len(explanation.Graph.Connections) != 1 || explanation.Graph.Connections[0].Node.Content != "" {
@@ -424,9 +264,9 @@ func TestUpdateDiscoversMaterialsIncrementally(t *testing.T) {
 	if err != nil || explained.Graph == nil || !strings.Contains(explained.Graph.Node.Content, "Project context for everyone") {
 		t.Fatalf("selected document evidence missing: %#v, %v", explained, err)
 	}
-	contextGraph, err := service.Graph(context.Background(), "", 20)
-	if err != nil || len(contextGraph.Nodes) == 0 || len(contextGraph.Edges) == 0 {
-		t.Fatalf("context graph missing: %#v, %v", contextGraph, err)
+	graphState, err := service.contextGraph(context.Background())
+	if err != nil || len(graphState.nodes) == 0 || len(graphState.edges) == 0 {
+		t.Fatalf("context graph missing: %#v, %v", graphState, err)
 	}
 	if err := os.WriteFile(readme, []byte("# Intent\nDomain-neutral project context.\n"), 0o600); err != nil {
 		t.Fatal(err)

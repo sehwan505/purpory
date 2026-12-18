@@ -17,7 +17,7 @@ import (
 	contextprepare "github.com/sehwan505/purpory/internal/prepare"
 )
 
-const usage = "usage: purpory [--root PATH] [--db PATH] [--project ID] [--expect-project ID] <setup|project|remember|review|prepare|query|explain|path|explore|embed|update|maintenance|model|integration|session|version>"
+const usage = "usage: purpory [--root PATH] [--db PATH] [--project ID] [--expect-project ID] <setup|project|remember|review|prepare|query|explain|path|explore|embed|update|maintenance|model|session|version>"
 
 func runCLI(ctx context.Context, service *product.Service, arguments []string, input io.Reader, output io.Writer) error {
 	if len(arguments) == 0 {

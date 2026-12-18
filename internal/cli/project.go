@@ -6,10 +6,8 @@ import (
 	"flag"
 	"fmt"
 	"io"
-	"strings"
 
 	product "github.com/sehwan505/purpory/internal/app"
-	"github.com/sehwan505/purpory/internal/integration"
 	"github.com/sehwan505/purpory/internal/launch"
 	"github.com/sehwan505/purpory/internal/store"
 )
@@ -17,7 +15,6 @@ import (
 func runSetupCommand(ctx context.Context, config launch.Config, arguments []string, output io.Writer) error {
 	flags := flag.NewFlagSet("setup", flag.ContinueOnError)
 	flags.SetOutput(output)
-	agent := flags.String("agent", "codex", "codex or claude")
 	id := flags.String("id", config.ProjectID, "project ID")
 	name := flags.String("name", "", "project name")
 	jsonOutput := flags.Bool("json", false, "write the setup result as JSON")
@@ -26,10 +23,6 @@ func runSetupCommand(ctx context.Context, config launch.Config, arguments []stri
 	}
 	if flags.NArg() > 1 {
 		return errors.New("setup accepts at most one project path")
-	}
-	*agent = strings.ToLower(strings.TrimSpace(*agent))
-	if *agent != "codex" && *agent != "claude" {
-		return errors.New("setup agent must be codex or claude")
 	}
 	root := config.Root
 	if flags.NArg() == 1 {
@@ -51,14 +44,10 @@ func runSetupCommand(ctx context.Context, config launch.Config, arguments []stri
 	if closeErr != nil {
 		return closeErr
 	}
-	integrationResult, err := integration.Install(*agent)
-	if err != nil {
-		return err
-	}
 	if *jsonOutput {
-		return writeJSON(output, map[string]any{"project": registered, "update": updated, "agent": *agent, "integration": integrationResult}, nil)
+		return writeJSON(output, map[string]any{"project": registered, "update": updated}, nil)
 	}
-	_, err = fmt.Fprintf(output, "Purpory is ready.\nProject: %s (%s)\nIndexed: %d materials, %d knowledge items\nAgent: %s (%s)\nNext: run `purpory query \"<question>\"` to find project context.\n", registered.Name, registered.Root, updated.MaterialCount, updated.EntityCount, *agent, integrationResult)
+	_, err = fmt.Fprintf(output, "Purpory is ready.\nProject: %s (%s)\nIndexed: %d materials, %d knowledge items\nNext: run `purpory query \"<question>\"` to find project context.\n", registered.Name, registered.Root, updated.MaterialCount, updated.EntityCount)
 	return err
 }
 

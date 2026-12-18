@@ -1,13 +1,13 @@
 # Architecture
 
-Purpory ships an independently installable CLI and Wails desktop. Both call
-shared services in `internal/app`. Source code is one Material alongside
-documents, notes, media, and external references; core storage and retrieval
-never require Git or a programming language.
+Purpory ships a standalone Go CLI that calls shared services in `internal/app`.
+Source code is one Material alongside documents, notes, media, and external
+references; core storage and retrieval never require Git or a programming
+language.
 
 ```text
-CLI / Wails UI → application services → project knowledge → SQLite
-                                      └ optional embeddings → Ollama / OpenAI-compatible
+CLI → application services → project knowledge → SQLite
+                           └ optional embeddings → Ollama / OpenAI-compatible
 
 update: discover Materials → extract facts → resolve relations → atomic publish
 Intent ── durable link ──▶ Material / Knowledge
@@ -27,33 +27,24 @@ Intent ── durable link ──▶ Material / Knowledge
 - `internal/prepare`: request validation, hint contracts, and rendering.
 - `internal/ollama`, `openai`: embedding providers; Ollama also owns local
   model discovery, installation, and startup.
-- `internal/integration`: Codex and Claude instructions and curation skill.
-- `frontend`: React UI backed by generated Wails bindings.
 
 Dependencies point inward. Provider, transport, filesystem, and SQLite details
 stay outside the core domain. Small interfaces live beside their consumers.
-There is one shared implementation for each CLI/desktop behavior.
 
 ## Projects and observations
 
-Projects are created only through explicit registration or the desktop's
-Projects page. Ordinary commands resolve registered Projects from their working
-directory and never create one as an observation side effect. Multiple matching
-Projects produce an ambiguity error.
+Projects are created only through explicit registration. Ordinary commands
+resolve registered Projects from their working directory and never create one as
+an observation side effect. Multiple matching Projects produce an ambiguity
+error.
 
 Resources describe observed workspaces; Views describe local folders/worktrees.
 Git emits one Resource with all local worktrees as Views. Ordinary folders use
-the same model. Unassigned observations retain path-only metadata, never prompts,
-transcripts, or Sessions. Sessions attach only after assignment.
-
-The desktop reads committed state on open/focus and writes only after explicit
-actions. Every page uses one Project scope. A Project can be opened while its
-local root is unavailable. Default Project/View selection uses total ordering
-including stable IDs.
+the same model.
 
 Purpory does not read transcripts, run background inference, or start a worker.
-Explicit memory writes and the invoked `purpory-curate` session are the only
-durable mutation paths.
+Explicit memory writes and `explore` graph edits are the only durable mutation
+paths.
 
 ## Knowledge and durable memory
 
@@ -67,7 +58,7 @@ publishes one observed snapshot in a transaction. Git indexing uses Git's own
 ignore rules. Extraction verifies the fingerprint of the same bytes it parses.
 If a Material changes between discovery and extraction, the update aborts.
 A database revision check rejects a snapshot computed before another update
-committed, including updates from separate CLI/desktop processes.
+committed, including updates from concurrent CLI processes.
 
 Updates never delete durable edges. Missing targets stay visible as
 `state=missing` and reconnect when the same stable reference returns.

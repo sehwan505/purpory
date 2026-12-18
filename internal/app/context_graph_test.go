@@ -40,11 +40,11 @@ func TestContextGraphDoesNotProjectWorkspaceSessions(t *testing.T) {
 	if err := service.SaveSession(context.Background(), "codex:workspace-only", "codex", "active"); err != nil {
 		t.Fatal(err)
 	}
-	result, err := service.Graph(context.Background(), "", 100)
+	result, err := service.contextGraph(context.Background())
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, node := range result.Nodes {
+	for _, node := range result.nodes {
 		if node.ID == "codex:workspace-only" || node.Kind == "session" {
 			t.Fatalf("workspace session leaked into canonical graph: %#v", node)
 		}

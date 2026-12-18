@@ -261,9 +261,9 @@ func TestMigrationFollowsLegacyVersions(t *testing.T) {
 	`).Scan(&tables); err != nil || tables != 2 {
 		t.Fatalf("migration 17 was not applied after legacy versions: %d %v", tables, err)
 	}
-	observations, err := database.Observations(ctx)
-	if err != nil || len(observations) != 1 || observations[0].Resource.ID != legacyResource.ID {
-		t.Fatalf("legacy Resource was not backfilled: %#v %v", observations, err)
+	var backfilled int
+	if err := database.db.QueryRowContext(ctx, `SELECT count(*) FROM resource_observations WHERE id = ?`, legacyResource.ID).Scan(&backfilled); err != nil || backfilled != 1 {
+		t.Fatalf("legacy Resource was not backfilled: %d %v", backfilled, err)
 	}
 	model, found, err := database.Setting(ctx, "model.embedding")
 	if err != nil || !found || model != "legacy-embed" {
@@ -588,53 +588,5 @@ func TestWorkspaceRoundTrip(t *testing.T) {
 	}
 	if len(workspace.Resources) != 1 || len(workspace.Resources[0].Views) != 1 || len(workspace.Resources[0].Views[0].Sessions) != 1 || len(workspace.UnmappedSessions) != 1 {
 		t.Fatalf("unexpected workspace: %#v", workspace)
-	}
-}
-
-func TestObservedResourceCanBelongToMultipleProjects(t *testing.T) {
-	ctx := context.Background()
-	database, err := Open(ctx, filepath.Join(t.TempDir(), "context.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer database.Close()
-	for _, value := range []project.Project{{ID: "one", Name: "One", Root: "/one"}, {ID: "two", Name: "Two", Root: "/two"}} {
-		if err := database.SaveProject(ctx, value); err != nil {
-			t.Fatal(err)
-		}
-	}
-	resource := project.Resource{ID: "repo", Provider: "git", Label: "Repo", Identity: "/repo/.git", Views: []project.View{{ID: "view", Root: "/repo", Available: true}}}
-	if err := database.SaveObservations(ctx, []project.Resource{resource}); err != nil {
-		t.Fatal(err)
-	}
-	for _, projectID := range []string{"one", "one", "two"} {
-		if err := database.AssignObservation(ctx, projectID, resource.ID); err != nil {
-			t.Fatal(err)
-		}
-	}
-	observations, err := database.Observations(ctx)
-	if err != nil || len(observations) != 1 || len(observations[0].ProjectIDs) != 2 {
-		t.Fatalf("unexpected observations: %#v %v", observations, err)
-	}
-	for _, current := range []project.Project{{ID: "one", Name: "One", Root: "/one"}, {ID: "two", Name: "Two", Root: "/two"}} {
-		workspace, err := database.Workspace(ctx, current)
-		if err != nil || len(workspace.Resources) != 1 || workspace.Resources[0].ID != resource.ID {
-			t.Fatalf("resource not assigned to %s: %#v %v", current.ID, workspace, err)
-		}
-	}
-	if err := database.SaveSession(ctx, "one", "view", "session", "codex", "ended"); err != nil {
-		t.Fatal(err)
-	}
-	removed, err := database.UnassignResource(ctx, "one", resource.ID)
-	if err != nil || !removed {
-		t.Fatalf("resource was not unassigned: %v %v", removed, err)
-	}
-	one, err := database.Workspace(ctx, project.Project{ID: "one", Name: "One", Root: "/one"})
-	if err != nil || one.Resources == nil || len(one.Resources) != 0 || len(one.UnmappedSessions) != 1 {
-		t.Fatalf("unassign did not preserve the session: %#v %v", one, err)
-	}
-	observations, err = database.Observations(ctx)
-	if err != nil || len(observations[0].ProjectIDs) != 1 || observations[0].ProjectIDs[0] != "two" {
-		t.Fatalf("unassign changed the wrong Project: %#v %v", observations, err)
 	}
 }

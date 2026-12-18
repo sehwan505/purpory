@@ -1,11 +1,9 @@
-// Package app coordinates product capabilities independently of Wails and CLI.
+// Package app coordinates product capabilities independently of delivery interfaces.
 package app
 
 import (
 	"context"
-	"crypto/rand"
 	"database/sql"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"os"
@@ -65,14 +63,6 @@ type QueryMatch struct {
 type QuerySignal struct {
 	Kind  string  `json:"kind"`
 	Score float64 `json:"score,omitempty"`
-}
-
-type GraphResult struct {
-	Nodes      []graph.Node `json:"nodes"`
-	Edges      []graph.Edge `json:"edges"`
-	TotalNodes int          `json:"totalNodes"`
-	TotalEdges int          `json:"totalEdges"`
-	Truncated  bool         `json:"truncated"`
 }
 
 type PrepareResult = contextprepare.Result
@@ -140,9 +130,6 @@ func registerProject(ctx context.Context, root, databasePath, projectID, name st
 	if err := database.SaveWorkspace(ctx, current.ID, workspace.Resources); err != nil {
 		return project.Project{}, err
 	}
-	if err := database.SaveObservations(ctx, workspace.Resources); err != nil {
-		return project.Project{}, err
-	}
 	return current, nil
 }
 
@@ -176,10 +163,6 @@ func openWithObserver(ctx context.Context, root, databasePath, projectID, expect
 			database.Close()
 			return nil, err
 		}
-		if err := database.SaveObservations(ctx, workspace.Resources); err != nil {
-			database.Close()
-			return nil, err
-		}
 	}
 	service, err := newService(ctx, databasePath, database, observer)
 	if err != nil {
@@ -192,8 +175,8 @@ func openWithObserver(ctx context.Context, root, databasePath, projectID, expect
 	return service, nil
 }
 
-// OpenDesktop opens the global desktop even when no Project exists yet.
-func OpenDesktop(ctx context.Context, databasePath, projectID string) (*Service, error) {
+// OpenGlobal opens global settings and provider credentials without requiring a registered Project.
+func OpenGlobal(ctx context.Context, databasePath string) (*Service, error) {
 	database, err := store.Open(ctx, databasePath)
 	if err != nil {
 		return nil, err
@@ -202,40 +185,6 @@ func OpenDesktop(ctx context.Context, databasePath, projectID string) (*Service,
 	if err != nil {
 		database.Close()
 		return nil, err
-	}
-	selectedID := strings.TrimSpace(projectID)
-	if selectedID == "" {
-		if saved, found, loadErr := database.Setting(ctx, "desktop.project"); loadErr != nil {
-			service.Close()
-			return nil, loadErr
-		} else if found {
-			selectedID = saved
-		}
-	}
-	if selectedID != "" {
-		if selected, loadErr := database.Project(ctx, selectedID); loadErr == nil {
-			service.project = selected
-			service.activeRoot = selected.Root
-			if service.activeRoot == "" {
-				service.activeRoot = service.firstProjectRoot(ctx)
-			}
-			return service, nil
-		} else if strings.TrimSpace(projectID) != "" {
-			service.Close()
-			return nil, loadErr
-		}
-	}
-	projects, err := database.Projects(ctx)
-	if err != nil {
-		service.Close()
-		return nil, err
-	}
-	if len(projects) > 0 {
-		service.project = projects[0]
-		service.activeRoot = projects[0].Root
-		if service.activeRoot == "" {
-			service.activeRoot = service.firstProjectRoot(ctx)
-		}
 	}
 	return service, nil
 }
@@ -267,117 +216,6 @@ func (s *Service) Close() error {
 
 func (s *Service) Status() Status {
 	return Status{Version: Version, Project: s.project}
-}
-
-func (s *Service) Projects(ctx context.Context) ([]project.Project, error) {
-	return s.store.Projects(ctx)
-}
-
-func (s *Service) CreateProject(ctx context.Context, name string) (Status, error) {
-	name = strings.TrimSpace(name)
-	if name == "" || len(name) > 120 {
-		return Status{}, errors.New("create project: name must be 1-120 characters")
-	}
-	projects, err := s.store.Projects(ctx)
-	if err != nil {
-		return Status{}, err
-	}
-	for _, existing := range projects {
-		if strings.EqualFold(existing.Name, name) {
-			return Status{}, fmt.Errorf("create project: name %q already exists", name)
-		}
-	}
-	var random [16]byte
-	if _, err := rand.Read(random[:]); err != nil {
-		return Status{}, fmt.Errorf("create project: ID: %w", err)
-	}
-	created := project.Project{ID: hex.EncodeToString(random[:]), Name: name}
-	if err := s.store.SaveProject(ctx, created); err != nil {
-		return Status{}, err
-	}
-	s.project = created
-	s.activeRoot = ""
-	if err := s.store.SaveSetting(ctx, "desktop.project", created.ID); err != nil {
-		return Status{}, err
-	}
-	return s.Status(), nil
-}
-
-func (s *Service) RemoveProject(ctx context.Context, projectID string) (Status, error) {
-	projectID = strings.TrimSpace(projectID)
-	removed, err := s.store.RemoveProject(ctx, projectID)
-	if err != nil {
-		return Status{}, err
-	}
-	if !removed {
-		return Status{}, fmt.Errorf("remove project: project %q does not exist", projectID)
-	}
-	if projectID != s.project.ID {
-		return s.Status(), nil
-	}
-	projects, err := s.store.Projects(ctx)
-	if err != nil {
-		return Status{}, err
-	}
-	s.project = project.Project{}
-	s.activeRoot = ""
-	if len(projects) == 0 {
-		return s.Status(), nil
-	}
-	return s.SelectProject(ctx, projects[0].ID)
-}
-
-func (s *Service) Observations(ctx context.Context) ([]project.Observation, error) {
-	return s.store.Observations(ctx)
-}
-
-func (s *Service) AssignResource(ctx context.Context, projectID, resourceID string) error {
-	if err := s.store.AssignObservation(ctx, projectID, resourceID); err != nil {
-		return err
-	}
-	if projectID == s.project.ID && s.activeRoot == "" {
-		s.activeRoot = s.firstProjectRoot(ctx)
-	}
-	return nil
-}
-
-func (s *Service) UnassignResource(ctx context.Context, projectID, resourceID string) (bool, error) {
-	removed, err := s.store.UnassignResource(ctx, projectID, resourceID)
-	if err == nil && removed && projectID == s.project.ID {
-		s.activeRoot = s.firstProjectRoot(ctx)
-	}
-	return removed, err
-}
-
-func (s *Service) SelectProject(ctx context.Context, projectID string) (Status, error) {
-	selected, err := s.store.Project(ctx, strings.TrimSpace(projectID))
-	if err != nil {
-		return Status{}, err
-	}
-	s.project = selected
-	s.activeRoot = selected.Root
-	if s.activeRoot == "" {
-		s.activeRoot = s.firstProjectRoot(ctx)
-	}
-	if err := s.store.SaveSetting(ctx, "desktop.project", selected.ID); err != nil {
-		return Status{}, err
-	}
-	return s.Status(), nil
-}
-
-func (s *Service) firstProjectRoot(ctx context.Context) string {
-	workspace, err := s.store.Workspace(ctx, s.project)
-	if err != nil {
-		return ""
-	}
-	for _, resource := range workspace.Resources {
-		for _, view := range resource.Views {
-			if view.Available {
-				return view.Root
-			}
-		}
-	}
-	return ""
 }
 
 func (s *Service) Remember(ctx context.Context, key string, kind memory.Kind, value, source *string) (store.SaveResult, error) {
@@ -521,22 +359,6 @@ func (s *Service) Query(ctx context.Context, query string, limit int) (QueryResu
 		}
 	}
 	return result, nil
-}
-
-func (s *Service) Graph(ctx context.Context, scope string, limit int) (GraphResult, error) {
-	if limit <= 0 || limit > 200 {
-		limit = 80
-	}
-	contextGraph, err := s.contextGraph(ctx)
-	if err != nil {
-		return GraphResult{}, err
-	}
-	seeds := contextGraph.seeds(scope)
-	if strings.TrimSpace(scope) != "" && len(seeds) == 0 {
-		return GraphResult{}, nil
-	}
-	nodes, edges := contextGraph.neighborhood(seeds, 2, limit)
-	return GraphResult{Nodes: nodeReferences(nodes), Edges: edges, TotalNodes: len(contextGraph.nodes), TotalEdges: len(contextGraph.edges), Truncated: len(contextGraph.nodes) > len(nodes)}, nil
 }
 
 func (s *Service) Explain(ctx context.Context, query string) (ExplainResult, error) {
@@ -748,9 +570,6 @@ func (s *Service) Update(ctx context.Context) (UpdateResult, error) {
 	if err := s.store.SaveWorkspace(ctx, s.project.ID, observed); err != nil {
 		return UpdateResult{}, err
 	}
-	if err := s.store.SaveObservations(ctx, observed); err != nil {
-		return UpdateResult{}, err
-	}
 	result.EntityCount = len(nodes)
 	result.RelationCount = len(edges)
 	return result, nil
@@ -776,10 +595,6 @@ func resourceRoot(resource project.Resource, activeRoot string) string {
 
 func sameRoot(left, right string) bool {
 	return filepath.Clean(left) == filepath.Clean(right)
-}
-
-func (s *Service) Workspace(ctx context.Context) (project.Workspace, error) {
-	return s.store.Workspace(ctx, s.project)
 }
 
 func (s *Service) SaveSession(ctx context.Context, sessionID, agent, status string) error {
@@ -834,7 +649,7 @@ func (s *Service) currentRoot(ctx context.Context) string {
 	if s.activeRoot != "" {
 		return s.activeRoot
 	}
-	return s.firstProjectRoot(ctx)
+	return s.project.Root
 }
 
 func (s *Service) ModelStatus(ctx context.Context) ollama.Status {

@@ -2,15 +2,6 @@
 /.claude/
 /.codex/
 /purpory-out/
-/build/bin/
-/build/cli/
-/frontend/dist/
-/frontend/node_modules/
-/frontend/.vite/
-/frontend/wailsjs/
-/frontend/package.json.md5
-*.tsbuildinfo
-__pycache__/
-*.egg-info/
+/build/
 coverage.out
 *.log
