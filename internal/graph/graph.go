@@ -22,6 +22,8 @@ const (
 	RelationRefines        = "refines"
 	RelationDependsOn      = "depends_on"
 	RelationConflictsWith  = "conflicts_with"
+	RelationContradicts    = "contradicts"
+	RelationSupersedes     = "supersedes"
 )
 
 // ReferenceID is stable within a project and keeps graph identities inspectable.

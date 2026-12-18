@@ -12,13 +12,23 @@ import (
 
 type Kind string
 
+type Status string
+
 const (
 	Note      Kind = "note"
 	Decision  Kind = "decision"
 	Reference Kind = "reference"
 
+	StatusDraft    Status = "draft"
+	StatusVerified Status = "verified"
+
 	DefaultLinkRelation = "related_to"
+	RelationDependsOn   = "depends_on"
+	RelationContradicts = "contradicts"
+	RelationSupersedes  = "supersedes"
 )
+
+var ErrPinned = errors.New("memory is pinned")
 
 func (k Kind) NodeKind() string {
 	switch k {
@@ -41,6 +51,8 @@ type Memory struct {
 	Kind      Kind    `json:"kind"`
 	Value     *string `json:"value,omitempty"`
 	Source    *string `json:"source,omitempty"`
+	Pinned    bool    `json:"pinned"`
+	Status    Status  `json:"status"`
 	Hash      string  `json:"hash"`
 	CreatedAt string  `json:"createdAt"`
 	UpdatedAt string  `json:"updatedAt"`
@@ -52,6 +64,8 @@ type Version struct {
 	Kind      Kind    `json:"kind"`
 	Value     *string `json:"value,omitempty"`
 	Source    *string `json:"source,omitempty"`
+	Pinned    bool    `json:"pinned"`
+	Status    Status  `json:"status"`
 	Hash      string  `json:"hash"`
 	CreatedAt string  `json:"createdAt"`
 }
@@ -68,6 +82,7 @@ type BatchChange struct {
 	Kind            Kind    `json:"kind"`
 	Value           *string `json:"value,omitempty"`
 	Source          *string `json:"source,omitempty"`
+	Status          Status  `json:"status,omitempty"`
 	ExpectedHash    *string `json:"expectedHash"`
 	ExpectedHashSet bool    `json:"-"`
 }
@@ -140,8 +155,20 @@ func New(projectID, key string, kind Kind, value, source *string) (Memory, error
 		Kind:      kind,
 		Value:     value,
 		Source:    source,
+		Status:    StatusDraft,
 		Hash:      hex.EncodeToString(sum[:]),
 	}, nil
+}
+
+func ValidateStatus(status Status) (Status, error) {
+	normalized := Status(strings.TrimSpace(string(status)))
+	if normalized == "" {
+		return StatusDraft, nil
+	}
+	if normalized != StatusDraft && normalized != StatusVerified {
+		return "", errors.New("validate memory: unsupported status")
+	}
+	return normalized, nil
 }
 
 func ValidateKey(key string) (string, error) {

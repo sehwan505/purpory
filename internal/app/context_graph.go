@@ -13,6 +13,8 @@ type contextGraph struct {
 	nodes        []graph.Node
 	edges        []graph.Edge
 	memoryByNode map[string]memory.Memory
+	memoryByKey  map[string]memory.Memory
+	links        []memory.Link
 }
 
 func (s *Service) contextGraph(ctx context.Context) (contextGraph, error) {
@@ -32,7 +34,12 @@ func (s *Service) contextGraph(ctx context.Context) (contextGraph, error) {
 }
 
 func newContextGraph(memories []memory.Memory, links []memory.Link, nodes []graph.Node, edges []graph.Edge) contextGraph {
-	result := contextGraph{nodes: nodes, memoryByNode: map[string]memory.Memory{}}
+	result := contextGraph{
+		nodes:        nodes,
+		memoryByNode: make(map[string]memory.Memory, len(memories)),
+		memoryByKey:  make(map[string]memory.Memory, len(memories)),
+		links:        links,
+	}
 	nodeByKey := make(map[string]string, len(memories))
 	for index := range result.nodes {
 		result.nodes[index].Path = graph.TopicPath(result.nodes[index])
@@ -40,6 +47,7 @@ func newContextGraph(memories []memory.Memory, links []memory.Link, nodes []grap
 	for _, entry := range memories {
 		id := memoryNodeID(entry)
 		result.memoryByNode[id] = entry
+		result.memoryByKey[entry.Key] = entry
 		nodeByKey[entry.Key] = id
 	}
 	seenEdges := make(map[string]bool, len(edges)+len(links))
@@ -104,9 +112,20 @@ func (g contextGraph) find(query string) (graph.Node, bool) {
 }
 
 func (g contextGraph) seeds(query string) []string {
+	return g.seedsScoped(query, "all")
+}
+
+func (g contextGraph) seedsScoped(query, scope string) []string {
 	query = strings.ToLower(strings.TrimSpace(query))
 	var result []string
 	for _, node := range g.nodes {
+		_, isMemory := g.memoryByNode[node.ID]
+		if scope == "memory" && !isMemory {
+			continue
+		}
+		if scope == "ingested" && isMemory {
+			continue
+		}
 		if query == "" || strings.Contains(strings.ToLower(strings.Join([]string{node.ID, node.Path, node.Label, node.Kind, node.MaterialURI, node.Locator, node.Content}, " ")), query) {
 			result = append(result, node.ID)
 		}

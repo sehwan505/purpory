@@ -27,8 +27,9 @@ type Store struct {
 }
 
 type SaveResult struct {
-	Action    string `json:"action"`
-	VersionID int64  `json:"versionId"`
+	Action      string   `json:"action"`
+	VersionID   int64    `json:"versionId"`
+	SimilarKeys []string `json:"similarKeys,omitempty"`
 }
 
 func DefaultPath() (string, error) {

@@ -254,6 +254,10 @@ func deleteSearchFTSNode(ctx context.Context, database databaseRunner, projectID
 }
 
 func (s *Store) SearchFTS(ctx context.Context, projectID, query string, limit int) ([]string, error) {
+	return s.SearchFTSScoped(ctx, projectID, query, limit, "all")
+}
+
+func (s *Store) SearchFTSScoped(ctx context.Context, projectID, query string, limit int, scope string) ([]string, error) {
 	terms := ftsTerms(query)
 	if len(terms) == 0 {
 		return nil, nil
@@ -261,11 +265,11 @@ func (s *Store) SearchFTS(ctx context.Context, projectID, query string, limit in
 	if limit <= 0 {
 		limit = 20
 	}
-	ids, err := s.searchFTSMatch(ctx, projectID, strings.Join(terms, " AND "), limit)
+	ids, err := s.searchFTSMatch(ctx, projectID, strings.Join(terms, " AND "), limit, scope)
 	if err != nil || len(terms) == 1 || len(ids) >= limit {
 		return ids, err
 	}
-	fallback, err := s.searchFTSMatch(ctx, projectID, strings.Join(terms, " OR "), limit)
+	fallback, err := s.searchFTSMatch(ctx, projectID, strings.Join(terms, " OR "), limit, scope)
 	if err != nil {
 		return nil, err
 	}
@@ -285,13 +289,42 @@ func (s *Store) SearchFTS(ctx context.Context, projectID, query string, limit in
 	return ids, nil
 }
 
-func (s *Store) searchFTSMatch(ctx context.Context, projectID, match string, limit int) ([]string, error) {
-	rows, err := s.db.QueryContext(ctx, `
-		SELECT node_id FROM search_fts
-		WHERE project_id = ? AND search_fts MATCH ?
-		ORDER BY bm25(search_fts), node_id
-		LIMIT ?
-	`, projectID, match, limit)
+func (s *Store) searchFTSMatch(ctx context.Context, projectID, match string, limit int, scope string) ([]string, error) {
+	var (
+		queryText string
+		args      []any
+	)
+	switch scope {
+	case "memory":
+		queryText = `
+			SELECT search_fts.node_id
+			FROM search_fts
+			JOIN nodes n ON n.project_id = search_fts.project_id AND n.id = search_fts.node_id
+			WHERE search_fts.project_id = ? AND n.owner = 'durable' AND search_fts MATCH ?
+			ORDER BY bm25(search_fts), search_fts.node_id
+			LIMIT ?
+		`
+		args = []any{projectID, match, limit}
+	case "ingested":
+		queryText = `
+			SELECT search_fts.node_id
+			FROM search_fts
+			JOIN nodes n ON n.project_id = search_fts.project_id AND n.id = search_fts.node_id
+			WHERE search_fts.project_id = ? AND n.owner = 'observed' AND search_fts MATCH ?
+			ORDER BY bm25(search_fts), search_fts.node_id
+			LIMIT ?
+		`
+		args = []any{projectID, match, limit}
+	default:
+		queryText = `
+			SELECT node_id FROM search_fts
+			WHERE project_id = ? AND search_fts MATCH ?
+			ORDER BY bm25(search_fts), node_id
+			LIMIT ?
+		`
+		args = []any{projectID, match, limit}
+	}
+	rows, err := s.db.QueryContext(ctx, queryText, args...)
 	if err != nil {
 		return nil, fmt.Errorf("search fts: %w", err)
 	}

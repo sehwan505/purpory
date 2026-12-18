@@ -244,6 +244,82 @@ func TestUpgradeFrom027To028MigratesMemoryLinksRelaxesConstraintAndBuildsFTS(t *
 	}
 }
 
+func TestUpgradeFrom028To029PreservesExistingMemoriesAsVerifiedAndDefaultsNewToDraft(t *testing.T) {
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "purpory028.db")
+	old := openAtMigration(t, ctx, path, 29)
+	defer old.Close()
+
+	if _, err := old.db.ExecContext(ctx, `INSERT INTO projects(id, name, root, description, registered) VALUES ('demo', 'Demo', '', 'Legacy', 1)`); err != nil {
+		t.Fatal(err)
+	}
+	val := "Existing durable fact from v028"
+	entry, err := memory.New("demo", "legacy.fact", memory.Decision, &val, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := old.db.ExecContext(ctx, `
+		INSERT INTO memories(project_id, key, kind, value, source, content_hash)
+		VALUES (?, ?, ?, ?, NULL, ?)
+	`, entry.ProjectID, entry.Key, entry.Kind, entry.Value, entry.Hash); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := old.db.ExecContext(ctx, `
+		INSERT INTO memory_versions(project_id, key, kind, value, source, content_hash)
+		VALUES (?, ?, ?, ?, NULL, ?)
+	`, entry.ProjectID, entry.Key, entry.Kind, entry.Value, entry.Hash); err != nil {
+		t.Fatal(err)
+	}
+	if err := old.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	openConcurrently(t, path)
+	upgraded, err := Open(ctx, path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer upgraded.Close()
+
+	legacy, err := upgraded.Memory(ctx, "demo", "legacy.fact")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if legacy.Status != memory.StatusVerified || legacy.Pinned {
+		t.Fatalf("upgraded legacy memory = %#v, want status=verified pinned=false", legacy)
+	}
+	versions, err := upgraded.MemoryVersions(ctx, "demo", "legacy.fact")
+	if err != nil || len(versions) != 1 || versions[0].Status != memory.StatusVerified || versions[0].Pinned {
+		t.Fatalf("upgraded legacy versions = %#v, %v", versions, err)
+	}
+
+	// Brand new memory defaults to draft + unpinned.
+	freshVal := "Brand new draft memory"
+	freshEntry, err := memory.New("demo", "fresh.note", memory.Note, &freshVal, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := upgraded.SaveMemory(ctx, freshEntry); err != nil {
+		t.Fatal(err)
+	}
+	fresh, err := upgraded.Memory(ctx, "demo", "fresh.note")
+	if err != nil || fresh.Status != memory.StatusDraft || fresh.Pinned {
+		t.Fatalf("new memory after v029 = %#v, %v", fresh, err)
+	}
+
+	// Raw SQL insert without status/pinned honors schema DEFAULT 'draft' and DEFAULT 0.
+	if _, err := upgraded.db.ExecContext(ctx, `
+		INSERT INTO memories(project_id, key, kind, value, content_hash)
+		VALUES ('demo', 'raw.default', 'note', 'raw value', 'deadbeef')
+	`); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := upgraded.Memory(ctx, "demo", "raw.default")
+	if err != nil || raw.Status != memory.StatusDraft || raw.Pinned {
+		t.Fatalf("raw SQL default after v029 = %#v, %v", raw, err)
+	}
+}
+
 func TestKnowledgePublishRejectsStaleProcess(t *testing.T) {
 	ctx := context.Background()
 	path := filepath.Join(t.TempDir(), "purpory.db")

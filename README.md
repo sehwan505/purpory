@@ -48,37 +48,44 @@ purpory project list
 ```
 
 Project selection priority: `--project <ID>` > `PURPORY_PROJECT_ID` >
-default project (`purpory project use <ID>`). When only one project exists, it
-is selected automatically.
+nearest regular `.purpory` marker file > default project
+(`purpory project use <ID>`). When only one project exists, it is selected
+automatically. See [docs/MEMORY_GUIDE.md](docs/MEMORY_GUIDE.md) for session
+protocols, trust/logic workflows, and multi-agent project selection.
 
 ### 2. Store, link, inspect, and recall memories
 
 ```sh
-# Store a decision or note with optional value + source reference
+# Store a decision or note with optional value + source reference (defaults to draft)
 purpory remember thesis.moat --kind decision \
   --value "Prioritize businesses with recurring cash flow and pricing power." \
   --source "reports/2026-framework.md"
 
-purpory remember checklist.earnings --kind note \
+# Promote to verified and pin core invariants (protected against overwrite/unpin/delete without --force)
+purpory remember --confirm thesis.moat
+purpory remember thesis.moat --pin
+
+purpory remember checklist.earnings --kind note --verified \
   --value "Verify gross margin trend and FCF conversion every quarter."
 
-# Connect related memories
-purpory link thesis.moat checklist.earnings --relation supports
+# Connect related memories (any label, plus native semantics for depends_on, contradicts, supersedes)
+purpory link checklist.earnings thesis.moat --relation depends_on
 purpory link --list thesis.moat
 
-# Read a single memory and its links
+# Read a single memory, its links, and trust/logic signals
 purpory get thesis.moat
 
-# 1-step recall (FTS5 + optional semantic embeddings + linked-memory PPR)
+# 1-step recall with optional scope/kind/prefix/verified filters
 purpory query "cash flow margin"
+purpory query --scope memory --kind decision --prefix thesis --verified-only "cash flow"
 purpory query --json "cash flow margin"
 
-# Manage memory history and atomic batches
+# Compact session-start index, history, and atomic batches
+purpory remember --list --brief
 purpory remember --list
 purpory remember --history thesis.moat
-purpory remember --confirm thesis.moat
 purpory remember --batch changes.json          # preview
-purpory remember --batch changes.json --apply  # atomic optimistic apply
+purpory remember --batch changes.json --apply  # atomic optimistic apply (add --force for pinned keys)
 purpory remember --delete checklist.earnings
 ```
 
@@ -130,7 +137,7 @@ purpory maintenance   # prune old versions & orphan embeddings, VACUUM SQLite
 
 ## Development
 
-Read [architecture](docs/ARCHITECTURE.md) and [code conventions](docs/CONVENTIONS.md).
+Read [memory guide](docs/MEMORY_GUIDE.md), [architecture](docs/ARCHITECTURE.md), and [code conventions](docs/CONVENTIONS.md).
 
 ```sh
 go fmt ./...

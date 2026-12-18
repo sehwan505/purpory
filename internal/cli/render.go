@@ -20,7 +20,7 @@ func renderQuery(result product.QueryResult, limit int) string {
 	if len(result.Matches) == 0 {
 		return "No matching memories found."
 	}
-	lines := make([]string, 0, len(result.Matches)*4+2)
+	lines := make([]string, 0, len(result.Matches)*6+2)
 	for index, match := range result.Matches {
 		if index == limit {
 			break
@@ -40,12 +40,36 @@ func renderQuery(result product.QueryResult, limit int) string {
 			}
 			signals = append(signals, label)
 		}
-		lines = append(lines, fmt.Sprintf("%d. %s [%s] (%s)", index+1, oneLine(title), match.Kind, strings.Join(signals, ", ")))
+		tags := []string{"[" + match.Kind + "]"}
+		if match.Pinned {
+			tags = append(tags, "[pinned]")
+		}
+		if match.Status != "" {
+			tags = append(tags, "["+string(match.Status)+"]")
+		}
+		meta := strings.Join(signals, ", ")
+		if match.UpdatedAt != "" {
+			meta = "updated: " + match.UpdatedAt + "; " + meta
+		}
+		lines = append(lines, fmt.Sprintf("%d. %s %s (%s)", index+1, oneLine(title), strings.Join(tags, " "), meta))
 		if match.Value != "" {
 			lines = append(lines, "   "+snippet(match.Value, 320))
 		}
 		if match.Source != "" {
 			lines = append(lines, "   source: "+oneLine(match.Source))
+		}
+		if match.PrerequisiteUpdated && len(match.StaleDependencies) > 0 {
+			lines = append(lines, "   warning: prerequisite updated (stale dependencies: "+strings.Join(match.StaleDependencies, ", ")+")")
+		}
+		if len(match.SupersededBy) > 0 {
+			lines = append(lines, "   superseded by: "+strings.Join(match.SupersededBy, ", "))
+		}
+		for _, contradiction := range match.Contradictions {
+			line := fmt.Sprintf("   contradicts: %s [%s] [%s]", contradiction.Key, contradiction.Kind, contradiction.Status)
+			if contradiction.Summary != "" {
+				line += " - " + contradiction.Summary
+			}
+			lines = append(lines, line)
 		}
 	}
 	return fitOutput(strings.Join(lines, "\n"), queryCharacterBudget)
@@ -55,12 +79,38 @@ func renderGet(result product.GetResult) string {
 	var lines []string
 	if result.Memory != nil {
 		item := result.Memory
-		lines = append(lines, fmt.Sprintf("%s [%s]", item.Key, item.Kind))
+		tags := []string{"[" + string(item.Kind) + "]"}
+		if item.Pinned {
+			tags = append(tags, "[pinned]")
+		}
+		if item.Status != "" {
+			tags = append(tags, "["+string(item.Status)+"]")
+		}
+		lines = append(lines, fmt.Sprintf("%s %s", item.Key, strings.Join(tags, " ")))
+		if item.UpdatedAt != "" {
+			lines = append(lines, "updated: "+item.UpdatedAt)
+		}
 		if item.Value != nil {
 			lines = append(lines, "value: "+*item.Value)
 		}
 		if item.Source != nil {
 			lines = append(lines, "source: "+*item.Source)
+		}
+		if result.PrerequisiteUpdated && len(result.StaleDependencies) > 0 {
+			lines = append(lines, "warning: prerequisite updated (stale dependencies: "+strings.Join(result.StaleDependencies, ", ")+")")
+		}
+		if len(result.SupersededBy) > 0 {
+			lines = append(lines, "superseded by: "+strings.Join(result.SupersededBy, ", "))
+		}
+		if len(result.Contradictions) > 0 {
+			lines = append(lines, "contradictions:")
+			for _, contradiction := range result.Contradictions {
+				line := fmt.Sprintf("  - %s [%s] [%s]", contradiction.Key, contradiction.Kind, contradiction.Status)
+				if contradiction.Summary != "" {
+					line += ": " + contradiction.Summary
+				}
+				lines = append(lines, line)
+			}
 		}
 		if len(result.Links) > 0 {
 			lines = append(lines, "links:")
@@ -86,6 +136,32 @@ func renderGet(result product.GetResult) string {
 		return fitOutput(strings.Join(lines, "\n"), getCharacterBudget)
 	}
 	return ""
+}
+
+func renderBriefMemories(items []product.BriefMemory) string {
+	if len(items) == 0 {
+		return "No memories found."
+	}
+	lines := make([]string, 0, len(items))
+	for _, item := range items {
+		tags := []string{"[" + string(item.Kind) + "]"}
+		if item.Pinned {
+			tags = append(tags, "[pinned]")
+		}
+		if item.Status != "" {
+			tags = append(tags, "["+string(item.Status)+"]")
+		}
+		date := item.UpdatedAt
+		if len(date) >= 10 {
+			date = date[:10]
+		}
+		line := fmt.Sprintf("%s %s (%s)", item.Key, strings.Join(tags, " "), date)
+		if item.Summary != "" {
+			line += " " + item.Summary
+		}
+		lines = append(lines, line)
+	}
+	return fitOutput(strings.Join(lines, "\n"), getCharacterBudget)
 }
 
 func renderLinks(links []memory.Link) string {

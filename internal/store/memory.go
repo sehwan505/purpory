@@ -5,19 +5,51 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/sehwan505/purpory/internal/graph"
 	"github.com/sehwan505/purpory/internal/memory"
 )
 
+type SaveOptions struct {
+	Force     bool
+	PinSet    bool
+	Pinned    bool
+	StatusSet bool
+	Status    memory.Status
+}
+
+type pinnedMemoryError struct {
+	key string
+}
+
+func (e pinnedMemoryError) Error() string {
+	return fmt.Sprintf("memory %q is pinned; pass --force to modify, unpin, or delete", e.key)
+}
+
+func (e pinnedMemoryError) Unwrap() error {
+	return memory.ErrPinned
+}
+
+func boolToInt(v bool) int {
+	if v {
+		return 1
+	}
+	return 0
+}
+
 func (s *Store) SaveMemory(ctx context.Context, value memory.Memory) (SaveResult, error) {
+	return s.SaveMemoryWithOptions(ctx, value, SaveOptions{})
+}
+
+func (s *Store) SaveMemoryWithOptions(ctx context.Context, value memory.Memory, opts SaveOptions) (SaveResult, error) {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return SaveResult{}, fmt.Errorf("save memory: begin: %w", err)
 	}
 	defer tx.Rollback()
-	result, err := saveMemory(ctx, tx, value)
+	result, err := saveMemory(ctx, tx, value, opts)
 	if err != nil {
 		return SaveResult{}, err
 	}
@@ -27,40 +59,163 @@ func (s *Store) SaveMemory(ctx context.Context, value memory.Memory) (SaveResult
 	return result, nil
 }
 
+func (s *Store) UpdateMemoryMetadata(ctx context.Context, projectID, key string, opts SaveOptions) (SaveResult, error) {
+	key, err := memory.ValidateKey(key)
+	if err != nil {
+		return SaveResult{}, err
+	}
+	if !opts.PinSet && !opts.StatusSet {
+		return SaveResult{}, errors.New("update memory: at least one metadata flag is required")
+	}
+	if opts.StatusSet {
+		status, err := memory.ValidateStatus(opts.Status)
+		if err != nil {
+			return SaveResult{}, err
+		}
+		opts.Status = status
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return SaveResult{}, fmt.Errorf("update memory: begin: %w", err)
+	}
+	defer tx.Rollback()
+	var pinnedInt int
+	var statusRaw string
+	err = tx.QueryRowContext(ctx,
+		"SELECT pinned, status FROM memories WHERE project_id = ? AND key = ?",
+		projectID, key,
+	).Scan(&pinnedInt, &statusRaw)
+	if errors.Is(err, sql.ErrNoRows) {
+		return SaveResult{}, fmt.Errorf("load memory %q: %w", key, sql.ErrNoRows)
+	}
+	if err != nil {
+		return SaveResult{}, fmt.Errorf("update memory: load current: %w", err)
+	}
+	currentPinned := pinnedInt != 0
+	currentStatus := memory.Status(statusRaw)
+	if currentPinned && opts.PinSet && !opts.Pinned && !opts.Force {
+		return SaveResult{}, pinnedMemoryError{key: key}
+	}
+	nextPinned := currentPinned
+	if opts.PinSet {
+		nextPinned = opts.Pinned
+	}
+	nextStatus := currentStatus
+	if opts.StatusSet {
+		nextStatus = opts.Status
+	}
+	if nextPinned == currentPinned && nextStatus == currentStatus {
+		return SaveResult{Action: "unchanged"}, nil
+	}
+	bumpTimestamp := nextStatus == memory.StatusVerified && currentStatus != memory.StatusVerified
+	if _, err := tx.ExecContext(ctx, `
+		UPDATE memories
+		SET pinned = ?, status = ?, updated_at = CASE WHEN ? THEN unixepoch() ELSE updated_at END
+		WHERE project_id = ? AND key = ?
+	`, boolToInt(nextPinned), nextStatus, boolToInt(bumpTimestamp), projectID, key); err != nil {
+		return SaveResult{}, fmt.Errorf("update memory: %w", err)
+	}
+	if err := tx.Commit(); err != nil {
+		return SaveResult{}, fmt.Errorf("update memory: commit: %w", err)
+	}
+	return SaveResult{Action: "updated"}, nil
+}
+
 type databaseRunner interface {
 	ExecContext(context.Context, string, ...any) (sql.Result, error)
 	QueryRowContext(context.Context, string, ...any) *sql.Row
 }
 
-func saveMemory(ctx context.Context, database databaseRunner, value memory.Memory) (SaveResult, error) {
-	var currentHash, currentKind string
-	err := database.QueryRowContext(ctx,
-		"SELECT content_hash, kind FROM memories WHERE project_id = ? AND key = ?",
+func saveMemory(ctx context.Context, database databaseRunner, value memory.Memory, opts SaveOptions) (SaveResult, error) {
+	status, err := memory.ValidateStatus(value.Status)
+	if err != nil {
+		return SaveResult{}, err
+	}
+	value.Status = status
+	if opts.StatusSet {
+		override, err := memory.ValidateStatus(opts.Status)
+		if err != nil {
+			return SaveResult{}, err
+		}
+		opts.Status = override
+	}
+	var currentHash, currentKind, currentStatusRaw string
+	var currentPinnedInt int
+	err = database.QueryRowContext(ctx,
+		"SELECT content_hash, kind, pinned, status FROM memories WHERE project_id = ? AND key = ?",
 		value.ProjectID, value.Key,
-	).Scan(&currentHash, &currentKind)
+	).Scan(&currentHash, &currentKind, &currentPinnedInt, &currentStatusRaw)
+
+	exists := true
 	action := "updated"
 	switch {
 	case errors.Is(err, sql.ErrNoRows):
+		exists = false
 		action = "created"
 	case err != nil:
 		return SaveResult{}, fmt.Errorf("save memory: load current: %w", err)
-	case currentHash == value.Hash:
-		if err := upsertMemoryNode(ctx, database, value); err != nil {
-			return SaveResult{}, err
+	}
+
+	var nextPinned bool
+	var nextStatus memory.Status
+	if !exists {
+		nextPinned = value.Pinned
+		if opts.PinSet {
+			nextPinned = opts.Pinned
 		}
-		return SaveResult{Action: "unchanged"}, nil
+		nextStatus = value.Status
+		if opts.StatusSet {
+			nextStatus = opts.Status
+		}
+	} else {
+		currentPinned := currentPinnedInt != 0
+		currentStatus := memory.Status(currentStatusRaw)
+		contentChanged := currentHash != value.Hash
+		if currentPinned && !opts.Force && (contentChanged || (opts.PinSet && !opts.Pinned)) {
+			return SaveResult{}, pinnedMemoryError{key: value.Key}
+		}
+		nextPinned = currentPinned
+		if opts.PinSet {
+			nextPinned = opts.Pinned
+		}
+		if opts.StatusSet {
+			nextStatus = opts.Status
+		} else if contentChanged {
+			nextStatus = memory.StatusDraft
+		} else {
+			nextStatus = currentStatus
+		}
+		if !contentChanged {
+			if err := upsertMemoryNode(ctx, database, value); err != nil {
+				return SaveResult{}, err
+			}
+			if nextPinned == currentPinned && nextStatus == currentStatus {
+				return SaveResult{Action: "unchanged"}, nil
+			}
+			bumpTimestamp := nextStatus == memory.StatusVerified && currentStatus != memory.StatusVerified
+			if _, err := database.ExecContext(ctx, `
+				UPDATE memories
+				SET pinned = ?, status = ?, updated_at = CASE WHEN ? THEN unixepoch() ELSE updated_at END
+				WHERE project_id = ? AND key = ?
+			`, boolToInt(nextPinned), nextStatus, boolToInt(bumpTimestamp), value.ProjectID, value.Key); err != nil {
+				return SaveResult{}, fmt.Errorf("save memory: update metadata: %w", err)
+			}
+			return SaveResult{Action: "updated"}, nil
+		}
 	}
 
 	if _, err := database.ExecContext(ctx, `
-		INSERT INTO memories (project_id, key, kind, value, source, content_hash)
-		VALUES (?, ?, ?, ?, ?, ?)
+		INSERT INTO memories (project_id, key, kind, value, source, content_hash, pinned, status)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(project_id, key) DO UPDATE SET
 			kind = excluded.kind,
 			value = excluded.value,
 			source = excluded.source,
 			content_hash = excluded.content_hash,
+			pinned = excluded.pinned,
+			status = excluded.status,
 			updated_at = unixepoch()
-	`, value.ProjectID, value.Key, value.Kind, value.Value, value.Source, value.Hash); err != nil {
+	`, value.ProjectID, value.Key, value.Kind, value.Value, value.Source, value.Hash, boolToInt(nextPinned), nextStatus); err != nil {
 		return SaveResult{}, fmt.Errorf("save memory: upsert: %w", err)
 	}
 	if currentKind != "" && memory.Kind(currentKind).NodeKind() != value.Kind.NodeKind() {
@@ -79,9 +234,9 @@ func saveMemory(ctx context.Context, database databaseRunner, value memory.Memor
 		return SaveResult{}, err
 	}
 	result, err := database.ExecContext(ctx, `
-		INSERT INTO memory_versions (project_id, key, kind, value, source, content_hash)
-		VALUES (?, ?, ?, ?, ?, ?)
-	`, value.ProjectID, value.Key, value.Kind, value.Value, value.Source, value.Hash)
+		INSERT INTO memory_versions (project_id, key, kind, value, source, content_hash, pinned, status)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+	`, value.ProjectID, value.Key, value.Kind, value.Value, value.Source, value.Hash, boolToInt(nextPinned), nextStatus)
 	if err != nil {
 		return SaveResult{}, fmt.Errorf("save memory: record version: %w", err)
 	}
@@ -119,16 +274,18 @@ func upsertMemoryNode(ctx context.Context, database databaseRunner, value memory
 
 func (s *Store) Memory(ctx context.Context, projectID, key string) (memory.Memory, error) {
 	var value memory.Memory
+	var pinnedInt int
 	var created, timestamp int64
 	err := s.db.QueryRowContext(ctx, `
-		SELECT project_id, key, kind, value, source, content_hash, created_at, updated_at
+		SELECT project_id, key, kind, value, source, pinned, status, content_hash, created_at, updated_at
 		FROM memories WHERE project_id = ? AND key = ?
 	`, projectID, key).Scan(
-		&value.ProjectID, &value.Key, &value.Kind, &value.Value, &value.Source, &value.Hash, &created, &timestamp,
+		&value.ProjectID, &value.Key, &value.Kind, &value.Value, &value.Source, &pinnedInt, &value.Status, &value.Hash, &created, &timestamp,
 	)
 	if err != nil {
 		return memory.Memory{}, fmt.Errorf("load memory: %w", err)
 	}
+	value.Pinned = pinnedInt != 0
 	value.CreatedAt = time.Unix(created, 0).UTC().Format(time.RFC3339)
 	value.UpdatedAt = time.Unix(timestamp, 0).UTC().Format(time.RFC3339)
 	return value, nil
@@ -136,7 +293,7 @@ func (s *Store) Memory(ctx context.Context, projectID, key string) (memory.Memor
 
 func (s *Store) MemoryVersions(ctx context.Context, projectID, key string) ([]memory.Version, error) {
 	rows, err := s.db.QueryContext(ctx, `
-		SELECT id, key, kind, value, source, content_hash, created_at
+		SELECT id, key, kind, value, source, pinned, status, content_hash, created_at
 		FROM memory_versions WHERE project_id = ? AND key = ? ORDER BY id DESC
 	`, projectID, key)
 	if err != nil {
@@ -146,10 +303,12 @@ func (s *Store) MemoryVersions(ctx context.Context, projectID, key string) ([]me
 	var versions []memory.Version
 	for rows.Next() {
 		var version memory.Version
+		var pinnedInt int
 		var created int64
-		if err := rows.Scan(&version.ID, &version.Key, &version.Kind, &version.Value, &version.Source, &version.Hash, &created); err != nil {
+		if err := rows.Scan(&version.ID, &version.Key, &version.Kind, &version.Value, &version.Source, &pinnedInt, &version.Status, &version.Hash, &created); err != nil {
 			return nil, fmt.Errorf("list memory versions: scan: %w", err)
 		}
+		version.Pinned = pinnedInt != 0
 		version.CreatedAt = time.Unix(created, 0).UTC().Format(time.RFC3339)
 		versions = append(versions, version)
 	}
@@ -157,8 +316,9 @@ func (s *Store) MemoryVersions(ctx context.Context, projectID, key string) ([]me
 }
 
 func (s *Store) Memories(ctx context.Context, projectID, prefix string) ([]memory.Memory, error) {
+	prefix = strings.TrimSuffix(strings.TrimSpace(prefix), ".")
 	query := `
-		SELECT project_id, key, kind, value, source, content_hash, created_at, updated_at
+		SELECT project_id, key, kind, value, source, pinned, status, content_hash, created_at, updated_at
 		FROM memories WHERE project_id = ?`
 	args := []any{projectID}
 	if prefix != "" {
@@ -174,12 +334,14 @@ func (s *Store) Memories(ctx context.Context, projectID, prefix string) ([]memor
 	var values []memory.Memory
 	for rows.Next() {
 		var value memory.Memory
+		var pinnedInt int
 		var created, timestamp int64
 		if err := rows.Scan(
-			&value.ProjectID, &value.Key, &value.Kind, &value.Value, &value.Source, &value.Hash, &created, &timestamp,
+			&value.ProjectID, &value.Key, &value.Kind, &value.Value, &value.Source, &pinnedInt, &value.Status, &value.Hash, &created, &timestamp,
 		); err != nil {
 			return nil, fmt.Errorf("list memories: scan: %w", err)
 		}
+		value.Pinned = pinnedInt != 0
 		value.CreatedAt = time.Unix(created, 0).UTC().Format(time.RFC3339)
 		value.UpdatedAt = time.Unix(timestamp, 0).UTC().Format(time.RFC3339)
 		values = append(values, value)

@@ -3,6 +3,7 @@ package cli
 import (
 	"bytes"
 	"encoding/json"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -98,5 +99,65 @@ func TestProjectAddListUseRemoveAndSelectionPriority(t *testing.T) {
 	errorOutput.Reset()
 	if code := Run([]string{"--db", database, "project", "remove", "dev"}, strings.NewReader(""), &output, &errorOutput); code != 0 || strings.TrimSpace(output.String()) != "true" {
 		t.Fatalf("project remove failed: code=%d out=%q err=%q", code, output.String(), errorOutput.String())
+	}
+}
+
+func TestDotPurporyMarkerFileRoutingPriority(t *testing.T) {
+	database := filepath.Join(t.TempDir(), "purpory.db")
+	workspace := t.TempDir()
+	nested := filepath.Join(workspace, "sub", "dir")
+	if err := os.MkdirAll(nested, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(workspace, ".purpory"), []byte("# workspace project\nalpha\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	var output, errorOutput bytes.Buffer
+	for _, id := range []string{"alpha", "beta"} {
+		output.Reset()
+		errorOutput.Reset()
+		if code := Run([]string{"--db", database, "project", "add", id}, strings.NewReader(""), &output, &errorOutput); code != 0 {
+			t.Fatalf("project add %s failed: %s", id, errorOutput.String())
+		}
+	}
+	// Default project is beta, but .purpory marker selects alpha.
+	output.Reset()
+	errorOutput.Reset()
+	if code := Run([]string{"--db", database, "project", "use", "beta"}, strings.NewReader(""), &output, &errorOutput); code != 0 {
+		t.Fatalf("project use failed: %s", errorOutput.String())
+	}
+
+	t.Chdir(nested)
+	t.Setenv("PURPORY_PROJECT_ID", "")
+
+	output.Reset()
+	errorOutput.Reset()
+	if code := Run([]string{"--db", database, "remember", "alpha.note", "--value", "From marker"}, strings.NewReader(""), &output, &errorOutput); code != 0 {
+		t.Fatalf("remember via .purpory failed: %s", errorOutput.String())
+	}
+	// Verify stored in alpha, not beta.
+	output.Reset()
+	errorOutput.Reset()
+	if code := Run([]string{"--db", database, "--project", "alpha", "remember", "--list"}, strings.NewReader(""), &output, &errorOutput); code != 0 || !strings.Contains(output.String(), "alpha.note") {
+		t.Fatalf("marker did not route to alpha: code=%d out=%q err=%q", code, output.String(), errorOutput.String())
+	}
+	output.Reset()
+	errorOutput.Reset()
+	if code := Run([]string{"--db", database, "--project", "beta", "remember", "--list"}, strings.NewReader(""), &output, &errorOutput); code != 0 || strings.Contains(output.String(), "alpha.note") {
+		t.Fatalf("marker leaked into beta: code=%d out=%q err=%q", code, output.String(), errorOutput.String())
+	}
+
+	// PURPORY_PROJECT_ID overrides .purpory.
+	t.Setenv("PURPORY_PROJECT_ID", "beta")
+	output.Reset()
+	errorOutput.Reset()
+	if code := Run([]string{"--db", database, "remember", "beta.note", "--value", "From env"}, strings.NewReader(""), &output, &errorOutput); code != 0 {
+		t.Fatalf("remember via env failed: %s", errorOutput.String())
+	}
+	output.Reset()
+	errorOutput.Reset()
+	if code := Run([]string{"--db", database, "--project", "beta", "remember", "--list"}, strings.NewReader(""), &output, &errorOutput); code != 0 || !strings.Contains(output.String(), "beta.note") {
+		t.Fatalf("env did not override marker: code=%d out=%q err=%q", code, output.String(), errorOutput.String())
 	}
 }

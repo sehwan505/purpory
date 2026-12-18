@@ -312,6 +312,10 @@ func TestCLIRejectsMutuallyExclusiveFlagsAndKeepsStdoutClean(t *testing.T) {
 		{"remember", "--history", "a.b", "--batch", "-"},
 		{"link", "--list", "--relation", "supports"},
 		{"link", "--list", "--delete", "a.b", "c.d"},
+		{"remember", "a.b", "--pin", "--unpin"},
+		{"remember", "a.b", "--verified", "--draft", "--value", "x"},
+		{"remember", "--brief"},
+		{"remember", "a.b", "--pin", "--kind", "decision"},
 	} {
 		output.Reset()
 		if err := runCLI(ctx, service, args, strings.NewReader("[]"), &output); err == nil {
@@ -320,5 +324,99 @@ func TestCLIRejectsMutuallyExclusiveFlagsAndKeepsStdoutClean(t *testing.T) {
 		if output.Len() != 0 {
 			t.Fatalf("failed command polluted stdout for %v: %q", args, output.String())
 		}
+	}
+}
+
+func TestTrustPinBriefAndQueryFilterCLI(t *testing.T) {
+	ctx := context.Background()
+	service := openCLIService(t, filepath.Join(t.TempDir(), "cli-trust.db"), "demo")
+
+	var output bytes.Buffer
+	// Save default draft memory.
+	if err := runCLI(ctx, service, []string{"remember", "thesis.core", "--kind", "decision", "--value", "Maintain strong free cash flow."}, bytes.NewReader(nil), &output); err != nil {
+		t.Fatal(err)
+	}
+	output.Reset()
+	if err := runCLI(ctx, service, []string{"get", "thesis.core"}, bytes.NewReader(nil), &output); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(output.String(), "[draft]") {
+		t.Fatalf("new memory missing [draft] tag in get output: %q", output.String())
+	}
+
+	// Confirm promotes to verified; standalone --pin pins without --force.
+	output.Reset()
+	if err := runCLI(ctx, service, []string{"remember", "--confirm", "thesis.core"}, bytes.NewReader(nil), &output); err != nil {
+		t.Fatal(err)
+	}
+	output.Reset()
+	if err := runCLI(ctx, service, []string{"remember", "thesis.core", "--pin"}, bytes.NewReader(nil), &output); err != nil {
+		t.Fatal(err)
+	}
+	output.Reset()
+	if err := runCLI(ctx, service, []string{"get", "thesis.core"}, bytes.NewReader(nil), &output); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(output.String(), "[pinned]") || !strings.Contains(output.String(), "[verified]") {
+		t.Fatalf("pinned/verified tags missing in get output: %q", output.String())
+	}
+
+	// Overwrite, unpin, delete without --force must fail with clear guidance.
+	for _, args := range [][]string{
+		{"remember", "thesis.core", "--kind", "decision", "--value", "Changed"},
+		{"remember", "thesis.core", "--unpin"},
+		{"remember", "--delete", "thesis.core"},
+	} {
+		output.Reset()
+		err := runCLI(ctx, service, args, bytes.NewReader(nil), &output)
+		if err == nil || !strings.Contains(err.Error(), "--force") {
+			t.Fatalf("expected --force error for %v, got %v", args, err)
+		}
+	}
+
+	// Overwrite WITH --force and --verified succeeds.
+	output.Reset()
+	if err := runCLI(ctx, service, []string{"remember", "thesis.core", "--kind", "decision", "--value", "Updated verified cash flow rule.", "--verified", "--force"}, bytes.NewReader(nil), &output); err != nil {
+		t.Fatal(err)
+	}
+
+	// Add a contradicting draft note and check query + brief output.
+	output.Reset()
+	if err := runCLI(ctx, service, []string{"remember", "thesis.risk", "--kind", "note", "--value", "Short-term capex can reduce cash flow."}, bytes.NewReader(nil), &output); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(output.String(), "similarKeys") || !strings.Contains(output.String(), "thesis.core") {
+		t.Fatalf("similarKeys hint missing from remember response: %q", output.String())
+	}
+	output.Reset()
+	if err := runCLI(ctx, service, []string{"link", "thesis.core", "thesis.risk", "--relation", "contradicts"}, bytes.NewReader(nil), &output); err != nil {
+		t.Fatal(err)
+	}
+
+	output.Reset()
+	if err := runCLI(ctx, service, []string{"remember", "--list", "--brief"}, bytes.NewReader(nil), &output); err != nil {
+		t.Fatal(err)
+	}
+	briefOut := output.String()
+	if !strings.Contains(briefOut, "thesis.core [decision] [pinned] [verified]") || !strings.Contains(briefOut, "thesis.risk [note] [draft]") {
+		t.Fatalf("brief text output unexpected: %q", briefOut)
+	}
+
+	output.Reset()
+	if err := runCLI(ctx, service, []string{"remember", "--list", "--brief", "--json"}, bytes.NewReader(nil), &output); err != nil {
+		t.Fatal(err)
+	}
+	var briefJSON []product.BriefMemory
+	if err := json.Unmarshal(output.Bytes(), &briefJSON); err != nil || len(briefJSON) != 2 || briefJSON[0].Key != "thesis.core" {
+		t.Fatalf("brief JSON output unexpected: %#v %v", briefJSON, err)
+	}
+
+	output.Reset()
+	if err := runCLI(ctx, service, []string{"query", "--scope", "memory", "--kind", "decision", "--prefix", "thesis", "--verified-only", "cash flow"}, bytes.NewReader(nil), &output); err != nil {
+		t.Fatal(err)
+	}
+	queryOut := output.String()
+	if !strings.Contains(queryOut, "[pinned]") || !strings.Contains(queryOut, "[verified]") || !strings.Contains(queryOut, "contradicts: thesis.risk") {
+		t.Fatalf("query text output missing trust/contradiction details: %q", queryOut)
 	}
 }

@@ -32,25 +32,40 @@ stay outside the core domain. Small interfaces live beside their consumers.
 
 Projects are lightweight named namespaces (`id`, `name`, optional `description`)
 created explicitly with `purpory project add`. Active project selection follows:
-`--project <ID>` > `PURPORY_PROJECT_ID` > saved default (`purpory project use <ID>`)
-> single registered project. Multiple registered projects without a default
-return an ambiguity error.
+`--project <ID>` > `PURPORY_PROJECT_ID` > nearest regular `.purpory` marker file
+(walking upward from CWD without inspecting `.git`) > saved default
+(`purpory project use <ID>`) > single registered project. Multiple registered
+projects without a match return an ambiguity error.
 
 Memory stores stable topic-first dot keys, kinds (`note`, `decision`,
-`reference`), optional `value` and/or `source` (at least one required), content
-hashes, and immutable version history. Manual batches validate expected hashes
-and apply atomically. Simple directed links (`memory_links`) connect existing
-memory keys with a relation label (`related_to` by default) and are cleaned up
-automatically when a memory is deleted.
+`reference`), optional `value` and/or `source` (at least one required), trust
+status (`draft` by default, promoted to `verified` via `--verified` or
+`--confirm`, reset to `draft` on unverified content edits), `pinned` protection
+(blocking overwrites, `--unpin`, `--delete`, and `--batch --apply` without
+`--force`), content hashes, and immutable version history. Manual batches
+validate expected hashes and apply atomically. `remember` also returns up to 3
+`similarKeys` hints to discourage duplicate key fragmentation, and
+`remember --list --brief` renders a compact session-start index ordered by
+pinned, decision, and recency.
+
+Simple directed links (`memory_links`) connect existing memory keys with any
+relation label (`related_to` by default) and are cleaned up automatically when a
+memory is deleted. Three universal logical relations carry native semantics in
+`get` and `query`: `depends_on` (flags `prerequisiteUpdated` and
+`staleDependencies` when a dependency is newer), `contradicts` (symmetrically
+attaches `contradictions`), and `supersedes` (marks `supersededBy` and applies a
+ranking penalty so replacements lead).
 
 ## Retrieval
 
 `query` combines SQLite FTS5 (`search_fts` with BM25), substring/exact fallback,
 optional cosine similarity from stored embeddings, and direction-aware Typed
 Personalized PageRank over memory links and optionally ingested relations.
-Results return 1-step recall with key/label, kind, value/content, and source.
-`get <key>` loads a single memory along with its links (or falls back to an
-ingested node).
+`query` supports `--scope all|memory|ingested`, `--kind`, `--prefix`, and
+`--verified-only` filters, boosts pinned memories (within active filters),
+demotes superseded memories, and returns 1-step recall with trust/logic metadata.
+`get <key>` loads a single memory along with its links and logical relation
+signals (or falls back to an ingested node).
 
 With the same database snapshot and embedding response, retrieval is
 deterministic. Embeddings retain bounded timeouts and fall back cleanly to
@@ -76,7 +91,7 @@ Provider endpoints and AES-GCM encrypted API keys live in global SQLite state
 with a sibling `purpory.db.key` (`0600`). Environment overrides stay
 process-local.
 
-Migrations are forward-only (`001` through `028`). Historical migration files
+Migrations are forward-only (`001` through `029`). Historical migration files
 remain solely to upgrade existing databases safely. Maintenance bounds each
 memory's version history (keeping the original plus newest 99 revisions),
 removes orphan embeddings, and runs SQLite `VACUUM`.

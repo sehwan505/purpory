@@ -31,38 +31,71 @@ func runCLI(ctx context.Context, service *product.Service, arguments []string, i
 		source := flags.String("source", "", "source reference")
 		kind := flags.String("kind", string(memory.Note), "note, decision, or reference")
 		list := flags.Bool("list", false, "list memories")
+		brief := flags.Bool("brief", false, "render a compact memory index with --list")
+		jsonOutput := flags.Bool("json", false, "write output as JSON")
 		history := flags.Bool("history", false, "list memory versions")
 		deleteMemory := flags.Bool("delete", false, "delete a memory")
-		confirm := flags.Bool("confirm", false, "confirm a memory is current")
+		confirm := flags.Bool("confirm", false, "confirm a memory is current and verified")
 		batch := flags.String("batch", "", "preview or apply a JSON batch file (- for stdin)")
 		apply := flags.Bool("apply", false, "apply a batch after optimistic-hash validation")
 		prefix := flags.String("prefix", "", "key prefix")
+		verified := flags.Bool("verified", false, "mark memory as verified")
+		draft := flags.Bool("draft", false, "mark memory as draft")
+		pin := flags.Bool("pin", false, "pin memory as protected core context")
+		unpin := flags.Bool("unpin", false, "unpin memory (requires --force)")
+		force := flags.Bool("force", false, "force modification, unpinning, or deletion of pinned memories")
 		if err := parseFlags(flags, arguments[1:]); err != nil {
 			return err
 		}
+		kindSet := false
+		flags.Visit(func(f *flag.Flag) {
+			if f.Name == "kind" {
+				kindSet = true
+			}
+		})
+		if *pin && *unpin {
+			return errors.New("remember: --pin and --unpin cannot be combined")
+		}
+		if *verified && *draft {
+			return errors.New("remember: --verified and --draft cannot be combined")
+		}
+		if *brief && !*list {
+			return errors.New("remember --brief requires --list")
+		}
 		if *list {
-			if flags.NArg() != 0 || *value != "" || *source != "" || *history || *deleteMemory || *confirm || *batch != "" || *apply {
+			if flags.NArg() != 0 || *value != "" || *source != "" || kindSet || *history || *deleteMemory || *confirm || *batch != "" || *apply || *pin || *unpin || *verified || *draft || *force {
 				return errors.New("remember --list cannot be combined with a key or other operation flags")
+			}
+			if *brief {
+				items, err := service.BriefMemories(ctx, *prefix)
+				if err != nil {
+					return err
+				}
+				if *jsonOutput {
+					return writeJSON(output, items, nil)
+				}
+				_, err = fmt.Fprintln(output, renderBriefMemories(items))
+				return err
 			}
 			result, err := service.Memories(ctx, *prefix)
 			return writeJSON(output, result, err)
 		}
 		if *history {
-			if flags.NArg() != 1 || *value != "" || *source != "" || *prefix != "" || *deleteMemory || *confirm || *batch != "" || *apply {
+			if flags.NArg() != 1 || *value != "" || *source != "" || kindSet || *prefix != "" || *deleteMemory || *confirm || *batch != "" || *apply || *pin || *unpin || *verified || *draft || *force {
 				return errors.New("remember --history requires one key and cannot be combined with other operation flags")
 			}
 			result, err := service.MemoryVersions(ctx, flags.Arg(0))
 			return writeJSON(output, result, err)
 		}
 		if *batch != "" {
-			if flags.NArg() != 0 || *value != "" || *source != "" || *prefix != "" || *deleteMemory || *confirm {
+			if flags.NArg() != 0 || *value != "" || *source != "" || kindSet || *prefix != "" || *deleteMemory || *confirm || *pin || *unpin || *verified || *draft {
 				return errors.New("remember --batch cannot be combined with a key or another operation")
 			}
 			changes, err := readMemoryBatch(input, *batch)
 			if err != nil {
 				return err
 			}
-			result, err := service.MemoryBatch(ctx, changes, *apply)
+			result, err := service.MemoryBatchWithForce(ctx, changes, *apply, *force)
 			return writeJSON(output, result, err)
 		}
 		if *apply {
@@ -75,17 +108,24 @@ func runCLI(ctx context.Context, service *product.Service, arguments []string, i
 			return errors.New("remember requires one key")
 		}
 		if *deleteMemory || *confirm {
-			if *deleteMemory && *confirm || *value != "" || *source != "" {
+			if (*deleteMemory && *confirm) || *value != "" || *source != "" || kindSet || *pin || *unpin || *verified || *draft {
 				return errors.New("remember --delete or --confirm requires one key and no value or source")
 			}
 			var result bool
 			var err error
 			if *deleteMemory {
-				result, err = service.DeleteMemory(ctx, flags.Arg(0))
+				result, err = service.DeleteMemoryWithForce(ctx, flags.Arg(0), *force)
 			} else {
 				result, err = service.ConfirmMemory(ctx, flags.Arg(0))
 			}
 			return writeJSON(output, result, err)
+		}
+		opts := product.RememberOptions{
+			Pin:      *pin,
+			Unpin:    *unpin,
+			Verified: *verified,
+			Draft:    *draft,
+			Force:    *force,
 		}
 		var valuePointer, sourcePointer *string
 		if *value != "" {
@@ -94,7 +134,14 @@ func runCLI(ctx context.Context, service *product.Service, arguments []string, i
 		if *source != "" {
 			sourcePointer = source
 		}
-		result, err := service.Remember(ctx, flags.Arg(0), memory.Kind(*kind), valuePointer, sourcePointer)
+		if valuePointer == nil && sourcePointer == nil && (opts.Pin || opts.Unpin || opts.Verified || opts.Draft) {
+			if kindSet {
+				return errors.New("remember requires --value or --source when setting --kind")
+			}
+			result, err := service.RememberWithOptions(ctx, flags.Arg(0), "", nil, nil, opts)
+			return writeJSON(output, result, err)
+		}
+		result, err := service.RememberWithOptions(ctx, flags.Arg(0), memory.Kind(*kind), valuePointer, sourcePointer, opts)
 		return writeJSON(output, result, err)
 	case "get":
 		flags := flag.NewFlagSet(command, flag.ContinueOnError)
@@ -166,6 +213,10 @@ func runCLI(ctx context.Context, service *product.Service, arguments []string, i
 		flags := flag.NewFlagSet(command, flag.ContinueOnError)
 		flags.SetOutput(io.Discard)
 		limit := flags.Int("limit", defaultQueryLimit, "maximum results")
+		scope := flags.String("scope", "all", "search scope: all, memory, or ingested")
+		kind := flags.String("kind", "", "memory kind filter: note, decision, or reference")
+		prefix := flags.String("prefix", "", "memory key prefix filter")
+		verifiedOnly := flags.Bool("verified-only", false, "return only verified memories")
 		jsonOutput := flags.Bool("json", false, "write the result as JSON")
 		if err := parseFlags(flags, arguments[1:]); err != nil {
 			return err
@@ -176,7 +227,13 @@ func runCLI(ctx context.Context, service *product.Service, arguments []string, i
 		if *limit < 1 || *limit > maximumQueryLimit {
 			return fmt.Errorf("query limit must be between 1 and %d", maximumQueryLimit)
 		}
-		result, err := service.Query(ctx, flags.Arg(0), *limit)
+		result, err := service.QueryWithOptions(ctx, flags.Arg(0), product.QueryOptions{
+			Limit:        *limit,
+			Scope:        *scope,
+			Kind:         *kind,
+			Prefix:       *prefix,
+			VerifiedOnly: *verifiedOnly,
+		})
 		if err != nil {
 			return err
 		}

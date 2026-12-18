@@ -319,3 +319,126 @@ func TestSearchFTSPrioritizesAllTermsBeforeORFallback(t *testing.T) {
 		t.Fatalf("AND match did not rank first: %#v %v", ids, err)
 	}
 }
+
+func TestPinProtectionAndTrustStatusTransitions(t *testing.T) {
+	ctx := context.Background()
+	database, err := Open(ctx, filepath.Join(t.TempDir(), "trust.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = database.Close() })
+	if err := database.SaveProject(ctx, project.Project{ID: "demo", Name: "Demo"}); err != nil {
+		t.Fatal(err)
+	}
+
+	v1 := "Initial hypothesis"
+	entry, err := memory.New("demo", "core.rule", memory.Decision, &v1, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := database.SaveMemory(ctx, entry); err != nil {
+		t.Fatal(err)
+	}
+	got, err := database.Memory(ctx, "demo", "core.rule")
+	if err != nil || got.Status != memory.StatusDraft || got.Pinned {
+		t.Fatalf("new memory should default to draft/unpinned: %#v %v", got, err)
+	}
+
+	// Confirm promotes to verified.
+	if ok, err := database.ConfirmMemory(ctx, "demo", "core.rule"); err != nil || !ok {
+		t.Fatalf("confirm failed: %v %v", ok, err)
+	}
+	got, _ = database.Memory(ctx, "demo", "core.rule")
+	if got.Status != memory.StatusVerified {
+		t.Fatalf("confirmed status = %q, want verified", got.Status)
+	}
+
+	// Editing a verified memory without --verified transitions back to draft.
+	v2 := "Revised hypothesis"
+	entry2, _ := memory.New("demo", "core.rule", memory.Decision, &v2, nil)
+	if _, err := database.SaveMemory(ctx, entry2); err != nil {
+		t.Fatal(err)
+	}
+	got, _ = database.Memory(ctx, "demo", "core.rule")
+	if got.Status != memory.StatusDraft {
+		t.Fatalf("edited verified memory without --verified = %q, want draft", got.Status)
+	}
+
+	// Editing with --verified keeps verified; pinning without --force succeeds.
+	v3 := "Verified rule"
+	entry3, _ := memory.New("demo", "core.rule", memory.Decision, &v3, nil)
+	if _, err := database.SaveMemoryWithOptions(ctx, entry3, SaveOptions{StatusSet: true, Status: memory.StatusVerified}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := database.UpdateMemoryMetadata(ctx, "demo", "core.rule", SaveOptions{PinSet: true, Pinned: true}); err != nil {
+		t.Fatal(err)
+	}
+	got, _ = database.Memory(ctx, "demo", "core.rule")
+	if !got.Pinned || got.Status != memory.StatusVerified {
+		t.Fatalf("pin/verified state unexpected: %#v", got)
+	}
+
+	// Confirming a pinned memory succeeds without --force.
+	if ok, err := database.ConfirmMemory(ctx, "demo", "core.rule"); err != nil || !ok {
+		t.Fatalf("confirm on pinned memory failed: %v %v", ok, err)
+	}
+
+	// Overwrite, unpin, and delete are all rejected without --force.
+	v4 := "Unauthorized overwrite"
+	entry4, _ := memory.New("demo", "core.rule", memory.Decision, &v4, nil)
+	if _, err := database.SaveMemory(ctx, entry4); !errors.Is(err, memory.ErrPinned) {
+		t.Fatalf("pinned overwrite without force = %v, want ErrPinned", err)
+	}
+	if _, err := database.UpdateMemoryMetadata(ctx, "demo", "core.rule", SaveOptions{PinSet: true, Pinned: false}); !errors.Is(err, memory.ErrPinned) {
+		t.Fatalf("unpin without force = %v, want ErrPinned", err)
+	}
+	if _, err := database.DeleteMemory(ctx, "demo", "core.rule"); !errors.Is(err, memory.ErrPinned) {
+		t.Fatalf("delete pinned without force = %v, want ErrPinned", err)
+	}
+
+	// Batch --apply touching a pinned memory fails atomically without --force.
+	otherVal := "Other note"
+	otherEntry, _ := memory.New("demo", "other.note", memory.Note, &otherVal, nil)
+	if _, err := database.SaveMemory(ctx, otherEntry); err != nil {
+		t.Fatal(err)
+	}
+	otherStored, _ := database.Memory(ctx, "demo", "other.note")
+	otherNext := "Other updated"
+	batch := []memory.BatchChange{
+		{Key: "other.note", Kind: memory.Note, Value: &otherNext, ExpectedHash: &otherStored.Hash, ExpectedHashSet: true},
+		{Key: "core.rule", Kind: memory.Decision, Value: &v4, ExpectedHash: &got.Hash, ExpectedHashSet: true},
+	}
+	if _, err := database.PreviewMemoryBatchWithForce(ctx, "demo", batch, true, false); !errors.Is(err, memory.ErrPinned) {
+		t.Fatalf("batch apply on pinned without force = %v, want ErrPinned", err)
+	}
+	// Ensure zero partial writes on other.note.
+	checkOther, _ := database.Memory(ctx, "demo", "other.note")
+	if *checkOther.Value != otherVal {
+		t.Fatalf("partial batch write occurred: %#v", checkOther)
+	}
+
+	// Batch --apply WITH --force succeeds and preserves pin on core.rule.
+	applied, err := database.PreviewMemoryBatchWithForce(ctx, "demo", batch, true, true)
+	if err != nil || !applied.Applied {
+		t.Fatalf("batch apply with force failed: %#v %v", applied, err)
+	}
+	got, _ = database.Memory(ctx, "demo", "core.rule")
+	if !got.Pinned || *got.Value != v4 || got.Status != memory.StatusDraft {
+		t.Fatalf("forced batch update state unexpected: %#v", got)
+	}
+
+	// Forced unpin and forced delete succeed.
+	if _, err := database.UpdateMemoryMetadata(ctx, "demo", "core.rule", SaveOptions{PinSet: true, Pinned: false, Force: true}); err != nil {
+		t.Fatalf("forced unpin failed: %v", err)
+	}
+	got, _ = database.Memory(ctx, "demo", "core.rule")
+	if got.Pinned {
+		t.Fatal("memory remained pinned after forced unpin")
+	}
+	if _, err := database.UpdateMemoryMetadata(ctx, "demo", "core.rule", SaveOptions{PinSet: true, Pinned: true}); err != nil {
+		t.Fatal(err)
+	}
+	if deleted, err := database.DeleteMemoryWithForce(ctx, "demo", "core.rule", true); err != nil || !deleted {
+		t.Fatalf("forced delete failed: %v %v", deleted, err)
+	}
+}

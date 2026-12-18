@@ -25,6 +25,18 @@ func TestNew(t *testing.T) {
 	if link, err := ValidateLink("a.one", "b.two", ""); err != nil || link.Relation != DefaultLinkRelation {
 		t.Fatalf("valid link rejected: %#v %v", link, err)
 	}
+	if got.Status != StatusDraft || got.Pinned {
+		t.Fatalf("default trust metadata unexpected: status=%q pinned=%v", got.Status, got.Pinned)
+	}
+	if status, err := ValidateStatus(""); err != nil || status != StatusDraft {
+		t.Fatalf("empty status validation failed: %q %v", status, err)
+	}
+	if status, err := ValidateStatus(StatusVerified); err != nil || status != StatusVerified {
+		t.Fatalf("verified status validation failed: %q %v", status, err)
+	}
+	if _, err := ValidateStatus("archived"); err == nil {
+		t.Fatal("unsupported status accepted")
+	}
 	if _, err := ValidateLink("a.one", "a.one", "related_to"); err == nil {
 		t.Fatal("self link accepted")
 	}

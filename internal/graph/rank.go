@@ -118,7 +118,12 @@ func TypedPPR(nodes []Node, edges []Edge, seeds map[string]float64) []Rank {
 
 func transitionWeight(relation string, forward bool) float64 {
 	switch relation {
-	case RelationConflictsWith:
+	case RelationConflictsWith, RelationContradicts:
+		return 1
+	case RelationSupersedes:
+		if forward {
+			return 0.2
+		}
 		return 1
 	case RelationAppliesTo, RelationRealizedBy, RelationVerifiedBy, RelationContradictedBy,
 		RelationRefines, RelationDependsOn:

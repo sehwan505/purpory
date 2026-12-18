@@ -39,19 +39,42 @@ type Status struct {
 	Project project.Project `json:"project"`
 }
 
+type RememberOptions struct {
+	Pin      bool
+	Unpin    bool
+	Verified bool
+	Draft    bool
+	Force    bool
+}
+
+type QueryOptions struct {
+	Limit        int
+	Scope        string
+	Kind         string
+	Prefix       string
+	VerifiedOnly bool
+}
+
 type QueryResult struct {
 	Matches []QueryMatch `json:"matches"`
 	Paths   []string     `json:"paths,omitempty"`
 }
 
 type QueryMatch struct {
-	Key     string        `json:"key,omitempty"`
-	Kind    string        `json:"kind"`
-	Label   string        `json:"label"`
-	Value   string        `json:"value,omitempty"`
-	Source  string        `json:"source,omitempty"`
-	Node    graph.Node    `json:"node"`
-	Signals []QuerySignal `json:"signals"`
+	Key                 string          `json:"key,omitempty"`
+	Kind                string          `json:"kind"`
+	Label               string          `json:"label"`
+	Value               string          `json:"value,omitempty"`
+	Source              string          `json:"source,omitempty"`
+	Pinned              bool            `json:"pinned,omitempty"`
+	Status              memory.Status   `json:"status,omitempty"`
+	UpdatedAt           string          `json:"updatedAt,omitempty"`
+	PrerequisiteUpdated bool            `json:"prerequisiteUpdated,omitempty"`
+	StaleDependencies   []string        `json:"staleDependencies,omitempty"`
+	Contradictions      []Contradiction `json:"contradictions,omitempty"`
+	SupersededBy        []string        `json:"supersededBy,omitempty"`
+	Node                graph.Node      `json:"node"`
+	Signals             []QuerySignal   `json:"signals"`
 }
 
 type QuerySignal struct {
@@ -60,9 +83,13 @@ type QuerySignal struct {
 }
 
 type GetResult struct {
-	Memory *memory.Memory `json:"memory,omitempty"`
-	Links  []memory.Link  `json:"links,omitempty"`
-	Node   *graph.Node    `json:"node,omitempty"`
+	Memory              *memory.Memory  `json:"memory,omitempty"`
+	Links               []memory.Link   `json:"links,omitempty"`
+	PrerequisiteUpdated bool            `json:"prerequisiteUpdated,omitempty"`
+	StaleDependencies   []string        `json:"staleDependencies,omitempty"`
+	Contradictions      []Contradiction `json:"contradictions,omitempty"`
+	SupersededBy        []string        `json:"supersededBy,omitempty"`
+	Node                *graph.Node     `json:"node,omitempty"`
 }
 
 type IngestResult struct {
@@ -193,22 +220,95 @@ func (s *Service) Status() Status {
 }
 
 func (s *Service) Remember(ctx context.Context, key string, kind memory.Kind, value, source *string) (store.SaveResult, error) {
+	return s.RememberWithOptions(ctx, key, kind, value, source, RememberOptions{})
+}
+
+func (s *Service) RememberWithOptions(ctx context.Context, key string, kind memory.Kind, value, source *string, opts RememberOptions) (store.SaveResult, error) {
+	if opts.Pin && opts.Unpin {
+		return store.SaveResult{}, errors.New("remember: --pin and --unpin cannot be combined")
+	}
+	if opts.Verified && opts.Draft {
+		return store.SaveResult{}, errors.New("remember: --verified and --draft cannot be combined")
+	}
+	saveOpts := store.SaveOptions{
+		Force: opts.Force,
+	}
+	if opts.Pin {
+		saveOpts.PinSet = true
+		saveOpts.Pinned = true
+	} else if opts.Unpin {
+		saveOpts.PinSet = true
+		saveOpts.Pinned = false
+	}
+	if opts.Verified {
+		saveOpts.StatusSet = true
+		saveOpts.Status = memory.StatusVerified
+	} else if opts.Draft {
+		saveOpts.StatusSet = true
+		saveOpts.Status = memory.StatusDraft
+	}
+	if value == nil && source == nil && (saveOpts.PinSet || saveOpts.StatusSet) {
+		return s.store.UpdateMemoryMetadata(ctx, s.project.ID, key, saveOpts)
+	}
 	entry, err := memory.New(s.project.ID, key, kind, value, source)
 	if err != nil {
 		return store.SaveResult{}, err
 	}
-	result, err := s.store.SaveMemory(ctx, entry)
+	result, err := s.store.SaveMemoryWithOptions(ctx, entry, saveOpts)
 	if err != nil {
 		return store.SaveResult{}, err
 	}
 	if err := s.syncNodeEmbeddings(ctx, []string{memoryNodeID(entry)}); err != nil {
 		return result, err
 	}
+	similar, err := s.findSimilarKeys(ctx, entry)
+	if err != nil {
+		return result, err
+	}
+	result.SimilarKeys = similar
 	return result, nil
 }
 
 func (s *Service) Memories(ctx context.Context, prefix string) ([]memory.Memory, error) {
 	return s.store.Memories(ctx, s.project.ID, strings.TrimSpace(prefix))
+}
+
+func (s *Service) BriefMemories(ctx context.Context, prefix string) ([]BriefMemory, error) {
+	memories, err := s.store.Memories(ctx, s.project.ID, strings.TrimSpace(prefix))
+	if err != nil {
+		return nil, err
+	}
+	sort.Slice(memories, func(i, j int) bool {
+		if memories[i].Pinned != memories[j].Pinned {
+			return memories[i].Pinned
+		}
+		leftDecision := memories[i].Kind == memory.Decision
+		rightDecision := memories[j].Kind == memory.Decision
+		if leftDecision != rightDecision {
+			return leftDecision
+		}
+		if memories[i].UpdatedAt != memories[j].UpdatedAt {
+			return memories[i].UpdatedAt > memories[j].UpdatedAt
+		}
+		return memories[i].Key < memories[j].Key
+	})
+	items := make([]BriefMemory, len(memories))
+	for index, entry := range memories {
+		source := ""
+		if entry.Source != nil {
+			source = *entry.Source
+		}
+		items[index] = BriefMemory{
+			Key:       entry.Key,
+			Kind:      entry.Kind,
+			Pinned:    entry.Pinned,
+			Status:    entry.Status,
+			UpdatedAt: entry.UpdatedAt,
+			Summary:   summarizeMemory(entry, briefSummaryMaxRunes),
+			Source:    source,
+		}
+	}
+	return items, nil
 }
 
 func (s *Service) Memory(ctx context.Context, key string) (memory.Memory, error) {
@@ -220,7 +320,11 @@ func (s *Service) MemoryVersions(ctx context.Context, key string) ([]memory.Vers
 }
 
 func (s *Service) DeleteMemory(ctx context.Context, key string) (bool, error) {
-	return s.store.DeleteMemory(ctx, s.project.ID, key)
+	return s.DeleteMemoryWithForce(ctx, key, false)
+}
+
+func (s *Service) DeleteMemoryWithForce(ctx context.Context, key string, force bool) (bool, error) {
+	return s.store.DeleteMemoryWithForce(ctx, s.project.ID, key, force)
 }
 
 func (s *Service) ConfirmMemory(ctx context.Context, key string) (bool, error) {
@@ -228,7 +332,11 @@ func (s *Service) ConfirmMemory(ctx context.Context, key string) (bool, error) {
 }
 
 func (s *Service) MemoryBatch(ctx context.Context, changes []memory.BatchChange, apply bool) (memory.BatchResult, error) {
-	result, err := s.store.PreviewMemoryBatch(ctx, s.project.ID, changes, apply)
+	return s.MemoryBatchWithForce(ctx, changes, apply, false)
+}
+
+func (s *Service) MemoryBatchWithForce(ctx context.Context, changes []memory.BatchChange, apply, force bool) (memory.BatchResult, error) {
+	result, err := s.store.PreviewMemoryBatchWithForce(ctx, s.project.ID, changes, apply, force)
 	if err != nil || !result.Applied {
 		return result, err
 	}
@@ -265,11 +373,7 @@ func (s *Service) Get(ctx context.Context, key string) (GetResult, error) {
 	}
 	entry, err := s.store.Memory(ctx, s.project.ID, key)
 	if err == nil {
-		links, linkErr := s.store.Links(ctx, s.project.ID, entry.Key)
-		if linkErr != nil {
-			return GetResult{}, linkErr
-		}
-		return GetResult{Memory: &entry, Links: links}, nil
+		return s.buildMemoryGetResult(ctx, entry, nil)
 	}
 	if !errors.Is(err, sql.ErrNoRows) {
 		return GetResult{}, err
@@ -284,37 +388,114 @@ func (s *Service) Get(ctx context.Context, key string) (GetResult, error) {
 		return GetResult{}, fmt.Errorf("get %q: %w", key, sql.ErrNoRows)
 	}
 	if entry, ok := contextGraph.memoryByNode[node.ID]; ok {
-		links, linkErr := s.store.Links(ctx, s.project.ID, entry.Key)
-		if linkErr != nil {
-			return GetResult{}, linkErr
-		}
-		return GetResult{Memory: &entry, Links: links}, nil
+		return s.buildMemoryGetResult(ctx, entry, contextGraph.memoryByKey)
 	}
 	return GetResult{Node: &node}, nil
 }
 
+func (s *Service) buildMemoryGetResult(ctx context.Context, entry memory.Memory, cached map[string]memory.Memory) (GetResult, error) {
+	links, err := s.store.Links(ctx, s.project.ID, entry.Key)
+	if err != nil {
+		return GetResult{}, err
+	}
+	var lookupErr error
+	loaded := cached
+	if loaded == nil {
+		loaded = map[string]memory.Memory{entry.Key: entry}
+	}
+	lookup := func(targetKey string) (memory.Memory, bool) {
+		if found, ok := loaded[targetKey]; ok {
+			return found, true
+		}
+		if cached != nil || lookupErr != nil {
+			return memory.Memory{}, false
+		}
+		other, err := s.store.Memory(ctx, s.project.ID, targetKey)
+		if err == nil {
+			loaded[targetKey] = other
+			return other, true
+		}
+		if !errors.Is(err, sql.ErrNoRows) {
+			lookupErr = err
+		}
+		return memory.Memory{}, false
+	}
+	logic := analyzeMemoryLogic(entry, links, lookup)
+	if lookupErr != nil {
+		return GetResult{}, lookupErr
+	}
+	return GetResult{
+		Memory:              &entry,
+		Links:               links,
+		PrerequisiteUpdated: logic.PrerequisiteUpdated,
+		StaleDependencies:   logic.StaleDependencies,
+		Contradictions:      logic.Contradictions,
+		SupersededBy:        logic.SupersededBy,
+	}, nil
+}
+
 func (s *Service) Query(ctx context.Context, query string, limit int) (QueryResult, error) {
+	return s.QueryWithOptions(ctx, query, QueryOptions{Limit: limit})
+}
+
+func (s *Service) QueryWithOptions(ctx context.Context, query string, opts QueryOptions) (QueryResult, error) {
 	query = strings.TrimSpace(query)
 	if query == "" {
 		return QueryResult{}, errors.New("query context: query is empty")
 	}
+	limit := opts.Limit
 	if limit <= 0 || limit > 100 {
 		limit = 20
 	}
+	scope := strings.TrimSpace(opts.Scope)
+	if scope == "" {
+		scope = "all"
+	}
+	if scope != "all" && scope != "memory" && scope != "ingested" {
+		return QueryResult{}, fmt.Errorf("query context: unsupported scope %q (want all, memory, or ingested)", scope)
+	}
+	kindFilter := memory.Kind(strings.TrimSpace(opts.Kind))
+	if kindFilter != "" && kindFilter != memory.Note && kindFilter != memory.Decision && kindFilter != memory.Reference {
+		return QueryResult{}, fmt.Errorf("query context: unsupported kind %q (want note, decision, or reference)", opts.Kind)
+	}
+	prefixFilter := strings.TrimSuffix(strings.TrimSpace(opts.Prefix), ".")
+	memoryOnlyFilters := kindFilter != "" || prefixFilter != "" || opts.VerifiedOnly
+	if scope == "ingested" && memoryOnlyFilters {
+		return QueryResult{Matches: []QueryMatch{}}, nil
+	}
+	effectiveScope := scope
+	if effectiveScope == "all" && memoryOnlyFilters {
+		effectiveScope = "memory"
+	}
+
 	contextGraph, err := s.contextGraph(ctx)
 	if err != nil {
 		return QueryResult{}, err
 	}
 	seedLimit := max(limit, 16)
-	ftsIDs, err := s.store.SearchFTS(ctx, s.project.ID, query, max(seedLimit*2, 32))
+	ftsIDs, err := s.store.SearchFTSScoped(ctx, s.project.ID, query, max(seedLimit*2, 32), effectiveScope)
 	if err != nil {
 		return QueryResult{}, err
 	}
-	semantic, err := s.semanticMatches(ctx, query, contextGraph.nodes, min(limit, 8))
+	semanticNodes := contextGraph.nodes
+	if effectiveScope != "all" {
+		semanticNodes = make([]graph.Node, 0, len(contextGraph.nodes))
+		for _, node := range contextGraph.nodes {
+			_, isMemory := contextGraph.memoryByNode[node.ID]
+			if effectiveScope == "memory" && !isMemory {
+				continue
+			}
+			if effectiveScope == "ingested" && isMemory {
+				continue
+			}
+			semanticNodes = append(semanticNodes, node)
+		}
+	}
+	semantic, err := s.semanticMatches(ctx, query, semanticNodes, min(limit, 8))
 	if err != nil {
 		return QueryResult{}, err
 	}
-	exactIDs := contextGraph.seeds(query)
+	exactIDs := contextGraph.seedsScoped(query, effectiveScope)
 	ranked := graph.TypedPPR(contextGraph.nodes, contextGraph.edges, pprSeeds(semantic, exactIDs, ftsIDs, seedLimit))
 	byID := make(map[string]graph.Node, len(contextGraph.nodes))
 	for _, node := range contextGraph.nodes {
@@ -332,12 +513,49 @@ func (s *Service) Query(ctx context.Context, query string, limit int) (QueryResu
 	for _, id := range exactIDs {
 		exactSet[id] = true
 	}
-	matches := make([]QueryMatch, 0, limit)
+	linksByKey := make(map[string][]memory.Link, len(contextGraph.links))
+	for _, link := range contextGraph.links {
+		linksByKey[link.FromKey] = append(linksByKey[link.FromKey], link)
+		linksByKey[link.ToKey] = append(linksByKey[link.ToKey], link)
+	}
+	lookupMemory := func(key string) (memory.Memory, bool) {
+		entry, ok := contextGraph.memoryByKey[key]
+		return entry, ok
+	}
+
+	type scoredMatch struct {
+		match QueryMatch
+		score float64
+		id    string
+	}
+	scored := make([]scoredMatch, 0, len(ranked))
 	for _, rank := range ranked {
 		node, found := byID[rank.NodeID]
 		if !found || strings.TrimSpace(node.Content) == "" && strings.TrimSpace(node.MaterialURI) == "" && !exactSet[node.ID] && !ftsSet[node.ID] {
 			continue
 		}
+		entry, isMemory := contextGraph.memoryByNode[node.ID]
+		if scope == "memory" && !isMemory {
+			continue
+		}
+		if scope == "ingested" && isMemory {
+			continue
+		}
+		if memoryOnlyFilters {
+			if !isMemory {
+				continue
+			}
+			if kindFilter != "" && entry.Kind != kindFilter {
+				continue
+			}
+			if prefixFilter != "" && !matchesKeyPrefix(entry.Key, prefixFilter) {
+				continue
+			}
+			if opts.VerifiedOnly && entry.Status != memory.StatusVerified {
+				continue
+			}
+		}
+
 		signals := []QuerySignal{{Kind: "typed-ppr", Score: rank.Score}}
 		if score, found := semanticScores[node.ID]; found {
 			signals = append(signals, QuerySignal{Kind: "semantic-seed", Score: score})
@@ -348,6 +566,7 @@ func (s *Service) Query(ctx context.Context, query string, limit int) (QueryResu
 		if exactSet[node.ID] {
 			signals = append(signals, QuerySignal{Kind: "exact"})
 		}
+		adjusted := rank.Score
 		match := QueryMatch{
 			Kind:    node.Kind,
 			Label:   node.Label,
@@ -356,9 +575,12 @@ func (s *Service) Query(ctx context.Context, query string, limit int) (QueryResu
 			Node:    node,
 			Signals: signals,
 		}
-		if entry, ok := contextGraph.memoryByNode[node.ID]; ok {
+		if isMemory {
 			match.Key = entry.Key
 			match.Kind = string(entry.Kind)
+			match.Pinned = entry.Pinned
+			match.Status = entry.Status
+			match.UpdatedAt = entry.UpdatedAt
 			if entry.Value != nil {
 				match.Value = *entry.Value
 			} else {
@@ -369,11 +591,34 @@ func (s *Service) Query(ctx context.Context, query string, limit int) (QueryResu
 			} else {
 				match.Source = ""
 			}
+			logic := analyzeMemoryLogic(entry, linksByKey[entry.Key], lookupMemory)
+			match.PrerequisiteUpdated = logic.PrerequisiteUpdated
+			match.StaleDependencies = logic.StaleDependencies
+			match.Contradictions = logic.Contradictions
+			match.SupersededBy = logic.SupersededBy
+			if entry.Pinned && len(logic.SupersededBy) == 0 {
+				adjusted *= pinnedRankMultiplier
+				match.Signals = append(match.Signals, QuerySignal{Kind: "pinned", Score: pinnedRankMultiplier})
+			}
+			if len(logic.SupersededBy) > 0 {
+				adjusted *= supersededRankMultiplier
+				match.Signals = append(match.Signals, QuerySignal{Kind: "superseded", Score: supersededRankMultiplier})
+			}
 		}
-		matches = append(matches, match)
-		if len(matches) == limit {
-			break
+		scored = append(scored, scoredMatch{match: match, score: adjusted, id: node.ID})
+	}
+	sort.Slice(scored, func(i, j int) bool {
+		if scored[i].score != scored[j].score {
+			return scored[i].score > scored[j].score
 		}
+		return scored[i].id < scored[j].id
+	})
+	if len(scored) > limit {
+		scored = scored[:limit]
+	}
+	matches := make([]QueryMatch, len(scored))
+	for index, item := range scored {
+		matches[index] = item.match
 	}
 	return QueryResult{Matches: matches, Paths: contextGraph.branches(query, limit)}, nil
 }
