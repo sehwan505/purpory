@@ -8,10 +8,13 @@ import (
 	"testing"
 )
 
-func TestRemovedModelDecisionCommandsHaveNoAliases(t *testing.T) {
-	service := openCLIService(t, t.TempDir(), filepath.Join(t.TempDir(), "purpory.db"), "demo")
+func TestRemovedCommandsHaveNoAliases(t *testing.T) {
+	database := filepath.Join(t.TempDir(), "purpory.db")
+	service := openCLIService(t, database, "demo")
 	for _, args := range [][]string{
-		{"reconcile"}, {"request", "list"}, {"decision", "list"},
+		{"reconcile"},
+		{"request", "list"},
+		{"decision", "list"},
 		{"model", "run", "old-model", "hello"},
 		{"model", "select", "gate", "old-model"},
 		{"model", "select", "reconcile", "old-model"},
@@ -21,20 +24,28 @@ func TestRemovedModelDecisionCommandsHaveNoAliases(t *testing.T) {
 		{"preflight", "codex"},
 		{"session-end", "codex"},
 		{"session-end", "hermes", "--defer"},
-		{"prepare", "--retain-input", "database"},
+		{"prepare", "database"},
+		{"session", "start", "s1"},
+		{"path", "a", "b"},
+		{"review", "list"},
+		{"explore", "status"},
+		{"explain", "a"},
+		{"setup", "."},
+		{"update"},
 	} {
 		if err := runCLI(context.Background(), service, args, strings.NewReader(""), io.Discard); err == nil {
 			t.Fatalf("removed command accepted: %q", args)
 		}
 	}
-	root := t.TempDir()
-	database := filepath.Join(t.TempDir(), "purpory.db")
 	for _, args := range [][]string{
-		{"--root", root, "--db", database, "integration", "codex", "install"},
-		{"--db", database, "setup", "--agent", "codex", root},
+		{"--db", database, "integration", "codex", "install"},
+		{"--db", database, "setup", t.TempDir()},
+		{"--db", database, "project", "resolve"},
+		{"--db", database, "--root", t.TempDir(), "query", "test"},
+		{"--db", database, "--expect-project", "demo", "query", "test"},
 	} {
 		if code := Run(args, strings.NewReader(""), io.Discard, io.Discard); code == 0 {
-			t.Fatalf("removed CLI command accepted: %q", args)
+			t.Fatalf("removed CLI invocation accepted: %q", args)
 		}
 	}
 }

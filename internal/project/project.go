@@ -1,4 +1,4 @@
-// Package project identifies the project associated with a working directory.
+// Package project defines lightweight project metadata and selection helpers.
 package project
 
 import (
@@ -9,22 +9,13 @@ import (
 
 var (
 	ErrNotRegistered = errors.New("project is not registered")
-	ErrAmbiguous     = errors.New("multiple projects match the working directory")
+	ErrAmbiguous     = errors.New("multiple projects exist; select one with --project or `purpory project use`")
 )
 
 type Project struct {
-	ID   string `json:"id"`
-	Name string `json:"name"`
-	Root string `json:"root"`
-}
-
-func Identify(current Project, explicitID string) Project {
-	id := RequestedID(explicitID)
-	if id == "" {
-		id = current.ID
-	}
-	current.ID = id
-	return current
+	ID          string `json:"id"`
+	Name        string `json:"name"`
+	Description string `json:"description,omitempty"`
 }
 
 func RequestedID(explicitID string) string {
@@ -32,4 +23,12 @@ func RequestedID(explicitID string) string {
 		return id
 	}
 	return strings.TrimSpace(os.Getenv("PURPORY_PROJECT_ID"))
+}
+
+func ValidateID(id string) (string, error) {
+	id = strings.TrimSpace(id)
+	if id == "" || len(id) > 120 || strings.ContainsAny(id, " \t\r\n") {
+		return "", errors.New("project ID must be 1-120 non-whitespace characters")
+	}
+	return id, nil
 }

@@ -1,29 +1,24 @@
 # Purpory
 
-Purpory is a standalone local project-context CLI written in Go. It discovers a
-project's Materials, preserves authored knowledge, and prepares the right
-context for the current task. Source code is one Material, not a product
-boundary. The preserved Python implementation lives at `../purpory-python` as
-the migration reference.
+Purpory is a lightweight, local project-memory CLI written in Go and backed by
+SQLite. It focuses on durable **memory storage and recall** (`remember`, `get`,
+`link`, `query`) with optional local/external semantic embeddings and optional
+document/code ingestion (`ingest <path>`).
 
-The rewrite follows three rules, in this order:
-
-1. Simplicity: use the standard library and direct code before abstractions.
-2. Consistency: one vocabulary and one path for each operation.
-3. Extensibility: add small consumer-owned interfaces only at real boundaries.
-
-Read [the architecture](docs/ARCHITECTURE.md), [code conventions](docs/CONVENTIONS.md),
-and [migration scope](docs/MIGRATION.md) before adding code.
+Projects do **not** require a local folder, Git repository, or codebase. Purpory
+works equally well for domain research, operations, and knowledge management
+(such as investment research and report workflows) as well as software
+development.
 
 ## Install
 
-Install the CLI on macOS or Linux:
+Install on macOS or Linux:
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/sehwan505/purpory/main/install.sh | sh
 ```
 
-On Windows, download and run the PowerShell installer:
+Install on Windows (PowerShell):
 
 ```powershell
 $installer = "$env:TEMP\purpory-install.ps1"
@@ -31,133 +26,115 @@ Invoke-WebRequest https://raw.githubusercontent.com/sehwan505/purpory/main/insta
 powershell -ExecutionPolicy Bypass -File $installer
 ```
 
-Downloaded release assets are verified against the release SHA-256 checksums.
-The CLI goes in the user-local binary directory, so installation does not
-require administrator access.
-
-To build and install from this source checkout:
+To build and install from source (Go 1.25+):
 
 ```sh
 make install
-```
-
-Windows source builds use `./install.ps1 -Local`. Remove a local installation
-with `make uninstall` or `./install.ps1 -Uninstall`. Uninstalling executables
-deliberately keeps project data in `~/.purpory`.
-
-You can also download `purpory-cli-*` from the latest GitHub release and place
-the `purpory` executable on your `PATH`.
-
-Set up and index the current project in one command:
-
-```sh
-purpory setup .
-```
-
-No model is required for the first run.
-
-Source builds require Go 1.25+:
-
-```sh
+# or build directly:
 go build -o build/purpory ./cmd/purpory
 ```
 
-The standalone CLI provides automation-friendly commands:
+Remove with `make uninstall` or `./install.ps1 -Uninstall` (keeps data in
+`~/.purpory`).
+
+## Quick Start
+
+### 1. Create and select a project (no folder or Git required)
 
 ```sh
-purpory project add .
-purpory --root /path/to/worktree project resolve
+purpory project add research --name "Market Research" --desc "Company memos and investment theses"
+purpory project use research
 purpory project list
-purpory project remove PROJECT_ID
-purpory update
-purpory update --json
-purpory remember --kind decision --value "Use SQLite" decision.database
-purpory --root /path/to/worktree --expect-project PROJECT_ID remember --list
-purpory remember --confirm decision.database
+```
+
+Project selection priority: `--project <ID>` > `PURPORY_PROJECT_ID` >
+default project (`purpory project use <ID>`). When only one project exists, it
+is selected automatically.
+
+### 2. Store, link, inspect, and recall memories
+
+```sh
+# Store a decision or note with optional value + source reference
+purpory remember thesis.moat --kind decision \
+  --value "Prioritize businesses with recurring cash flow and pricing power." \
+  --source "reports/2026-framework.md"
+
+purpory remember checklist.earnings --kind note \
+  --value "Verify gross margin trend and FCF conversion every quarter."
+
+# Connect related memories
+purpory link thesis.moat checklist.earnings --relation supports
+purpory link --list thesis.moat
+
+# Read a single memory and its links
+purpory get thesis.moat
+
+# 1-step recall (FTS5 + optional semantic embeddings + linked-memory PPR)
+purpory query "cash flow margin"
+purpory query --json "cash flow margin"
+
+# Manage memory history and atomic batches
+purpory remember --list
+purpory remember --history thesis.moat
+purpory remember --confirm thesis.moat
 purpory remember --batch changes.json          # preview
-purpory remember --batch changes.json --apply  # optimistic, atomic apply
-purpory query "database decision"                       # up to five navigation hints
-purpory explain game.lol.play-rule game.lol.items       # load selected evidence
-purpory path "game.lol.play-rule" "file:docs/rules.md" # inspect relationships
-purpory query --json "database decision"                # machine-readable navigation result
-purpory prepare "How does project update work?"
-purpory prepare --session agent-1 --budget 2000 --json "How does project update work?"
-purpory review list open
+purpory remember --batch changes.json --apply  # atomic optimistic apply
+purpory remember --delete checklist.earnings
+```
+
+### 3. Optional ingestion of documents or source code (`ingest <path>`)
+
+When you also want to search local documents (Markdown, plain text, YAML, JSON)
+or source code (Go, Python, JS/TS, Java, Kotlin, Rust) alongside your memories,
+explicitly ingest a file or directory:
+
+```sh
+purpory ingest ./reports
+purpory ingest ./src/service.go
+purpory query "valuation model"
+```
+
+`ingest` walks only the given `<path>` without inspecting parent `.git`
+directories, and preserves all durable memories and memory links.
+
+### 4. Optional semantic embeddings (`embed` & `model`)
+
+Purpory works offline out of the box with SQLite FTS5 and linked-memory
+ranking. To enable semantic recall via Ollama or an OpenAI-compatible API:
+
+```sh
+# Local Ollama
 purpory model status
 purpory model start
 purpory model install qwen3-embedding:0.6b embedding
-purpory model select embedding openai text-embedding-3-small
-purpory embed                              # fill every missing intent/knowledge embedding
-purpory embed 100                          # optionally bound one backfill run
-purpory maintenance                        # prune bounded history/orphan vectors and VACUUM SQLite
-```
+purpory embed
 
-Register a Project once with `project add` before using project-scoped commands.
-Ordinary CLI commands resolve the working directory against registered Projects
-and never create one implicitly.
-`project resolve` performs that lookup through a read-only database connection.
-`--expect-project` verifies automatic resolution before `remember`,
-`query`, or `explain`; it cannot be combined with `--project` or
-`PURPORY_PROJECT_ID` and does not refresh workspace assignments.
-`project remove` only unregisters a Project; its stored history is preserved and
-becomes available again if the same ID is registered later.
-
-Memories and durable links change through explicit writes. Git repositories are
-observed as one Resource with all local worktrees represented as Views; indexing
-honors Git's standard ignore rules. Non-Git folders use the same workspace model.
-
-`purpory update` discovers all local Materials, fingerprints them, extracts only
-new or changed inputs, resolves project-wide relationships, and publishes the
-new knowledge snapshot atomically.
-
-Run `purpory maintenance` periodically after updates. It preserves each memory's
-original version plus its 99 newest revisions and any revision referenced by a
-review, retains the newest 100 navigation events per Session, removes orphan
-embeddings, and compacts SQLite.
-
-Data is stored in `~/.purpory/purpory.db`. Set `PURPORY_DATABASE` to use another
-database and `PURPORY_OLLAMA_URL` to use a non-default Ollama endpoint.
-`prepare` directly retrieves context using exact matches, optional embeddings,
-Typed PPR ranking, session navigation, and token budgeting. Empty retrieval and
-greetings return `skip`; there is no model classification or generated question.
-With a fixed project snapshot, session state, and embedding response, retrieval
-is deterministic.
-
-Configure an OpenAI-compatible API from the CLI without putting its secret in
-shell history:
-
-```sh
+# OpenAI-compatible API (secret via stdin only)
 printf '%s\n' "$OPENAI_API_KEY" | purpory model provider configure openai \
   --url https://api.openai.com/v1 --api-key-stdin
-purpory model provider status
-purpory model provider clear-key openai
+purpory model select embedding openai text-embedding-3-small
+purpory embed
 ```
 
-The endpoint and encrypted API key are stored in Purpory's global database; the
-local encryption key is written beside the database as `purpory.db.key` with
-mode `0600` where supported. Back up both files for recovery, but treat the key
-file as a secret. Secrets never appear in command output. Environment
-variables `PURPORY_OPENAI_API_KEY` and `PURPORY_OPENAI_BASE_URL` override saved
-values; remote endpoints must use HTTPS. Selecting an external embedding provider sends knowledge and query text to that
-service. The only model role is `embedding`; choose Ollama or an OpenAI-compatible
-provider. Dimensions default to 512 and can be set through
-`PURPORY_EMBEDDING_DIMENSIONS`. Provider and model can be overridden with
-`PURPORY_EMBEDDING_PROVIDER` and `PURPORY_EMBEDDING_MODEL`.
-
-Vectors are isolated by provider, model, and dimensions. Changing the binding
-makes nodes pending until an explicit `purpory embed`. Explicit memory writes
-refresh vectors for the selected binding. Embedding timeout/fallback behavior
-is unchanged.
-
-Existing databases migrate automatically. Before removing model-decision tables
-and credentials, migration 27 saves a database-only backup at
-`purpory.db.before-027-*.bak` beside the database; retain the sibling encryption
-key to recover encrypted credentials. Durable memories, versions, graph links,
-sessions, reviews, navigation, and embeddings are preserved. Historical migration
-files remain solely to upgrade existing databases; removed commands have no aliases.
-
-Run the model-free first-value and retrieval-budget checks with:
+### 5. Maintenance
 
 ```sh
+purpory maintenance   # prune old versions & orphan embeddings, VACUUM SQLite
+```
+
+## Configuration & Storage
+
+- Database path: `~/.purpory/purpory.db` (override with `--db PATH` or `PURPORY_DATABASE`)
+- Encrypted provider credentials: stored in SQLite using a sibling `purpory.db.key` (`0600`)
+- Environment overrides: `PURPORY_PROJECT_ID`, `PURPORY_OLLAMA_URL`, `PURPORY_OPENAI_API_KEY`, `PURPORY_OPENAI_BASE_URL`, `PURPORY_EMBEDDING_PROVIDER`, `PURPORY_EMBEDDING_MODEL`, `PURPORY_EMBEDDING_DIMENSIONS`
+
+## Development
+
+Read [architecture](docs/ARCHITECTURE.md) and [code conventions](docs/CONVENTIONS.md).
+
+```sh
+go fmt ./...
+go vet ./...
+go test ./...
 make product-eval
 ```

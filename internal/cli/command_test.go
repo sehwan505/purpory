@@ -12,17 +12,15 @@ import (
 	"testing"
 
 	product "github.com/sehwan505/purpory/internal/app"
-	"github.com/sehwan505/purpory/internal/graph"
 	"github.com/sehwan505/purpory/internal/memory"
-	"github.com/sehwan505/purpory/internal/store"
 )
 
-func openCLIService(t *testing.T, root, database, id string) *product.Service {
+func openCLIService(t *testing.T, database, id string) *product.Service {
 	t.Helper()
-	if _, err := product.RegisterProject(context.Background(), root, database, id, ""); err != nil {
+	if _, err := product.AddProject(context.Background(), database, id, "", ""); err != nil {
 		t.Fatal(err)
 	}
-	service, err := product.Open(context.Background(), root, database, id)
+	service, err := product.Open(context.Background(), database, id)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -30,30 +28,105 @@ func openCLIService(t *testing.T, root, database, id string) *product.Service {
 	return service
 }
 
-func TestUpdateJSON(t *testing.T) {
-	root := t.TempDir()
-	if err := os.WriteFile(filepath.Join(root, "brief.txt"), []byte("A project for everyone."), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	service := openCLIService(t, root, filepath.Join(t.TempDir(), "purpory.db"), "demo")
+func TestRememberGetLinkAndQueryWorkflow(t *testing.T) {
+	ctx := context.Background()
+	service := openCLIService(t, filepath.Join(t.TempDir(), "purpory.db"), "demo")
+
 	var output bytes.Buffer
-	if err := runCLI(context.Background(), service, []string{"update", "--json"}, bytes.NewReader(nil), &output); err != nil {
+	if err := runCLI(ctx, service, []string{"remember", "decision.storage", "--kind", "decision", "--value", "Use SQLite for local memory.", "--source", "docs/adr-001.md"}, bytes.NewReader(nil), &output); err != nil {
 		t.Fatal(err)
 	}
-	var result product.UpdateResult
+	output.Reset()
+	if err := runCLI(ctx, service, []string{"remember", "ops.backup", "--kind", "note", "--value", "Back up purpory.db daily."}, bytes.NewReader(nil), &output); err != nil {
+		t.Fatal(err)
+	}
+	output.Reset()
+	if err := runCLI(ctx, service, []string{"link", "decision.storage", "ops.backup", "--relation", "supports"}, bytes.NewReader(nil), &output); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(output.String(), "decision.storage --supports--> ops.backup") {
+		t.Fatalf("unexpected link output: %q", output.String())
+	}
+
+	output.Reset()
+	if err := runCLI(ctx, service, []string{"link", "--list", "decision.storage"}, bytes.NewReader(nil), &output); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(output.String(), "decision.storage --supports--> ops.backup") {
+		t.Fatalf("unexpected link list output: %q", output.String())
+	}
+
+	output.Reset()
+	if err := runCLI(ctx, service, []string{"get", "decision.storage"}, bytes.NewReader(nil), &output); err != nil {
+		t.Fatal(err)
+	}
+	gotText := output.String()
+	if !strings.Contains(gotText, "Use SQLite for local memory.") || !strings.Contains(gotText, "docs/adr-001.md") || !strings.Contains(gotText, "ops.backup") {
+		t.Fatalf("get output missing fields: %q", gotText)
+	}
+
+	output.Reset()
+	if err := runCLI(ctx, service, []string{"query", "SQLite"}, bytes.NewReader(nil), &output); err != nil {
+		t.Fatal(err)
+	}
+	queryText := output.String()
+	if !strings.Contains(queryText, "Use SQLite for local memory.") || !strings.Contains(queryText, "docs/adr-001.md") || !strings.Contains(queryText, "ops.backup") {
+		t.Fatalf("1-step query missing value/source/linked memory: %q", queryText)
+	}
+
+	output.Reset()
+	if err := runCLI(ctx, service, []string{"query", "--json", "SQLite"}, bytes.NewReader(nil), &output); err != nil {
+		t.Fatal(err)
+	}
+	var parsed product.QueryResult
+	if err := json.Unmarshal(output.Bytes(), &parsed); err != nil || len(parsed.Matches) < 2 || parsed.Matches[0].Value != "Use SQLite for local memory." {
+		t.Fatalf("unexpected query JSON: %#v %v", parsed, err)
+	}
+
+	output.Reset()
+	if err := runCLI(ctx, service, []string{"link", "--delete", "decision.storage", "ops.backup"}, bytes.NewReader(nil), &output); err != nil || strings.TrimSpace(output.String()) != "true" {
+		t.Fatalf("link delete failed: %q %v", output.String(), err)
+	}
+}
+
+func TestIngestOptionalDirectoryAndSingleFile(t *testing.T) {
+	ctx := context.Background()
+	docsDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(docsDir, "brief.md"), []byte("# Strategy\nFocus on durable competitive moats.\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(docsDir, "calc.go"), []byte("package calc\nfunc Valuation() int { return 42 }\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	service := openCLIService(t, filepath.Join(t.TempDir(), "purpory.db"), "demo")
+
+	var output bytes.Buffer
+	if err := runCLI(ctx, service, []string{"ingest", "--json", docsDir}, bytes.NewReader(nil), &output); err != nil {
+		t.Fatal(err)
+	}
+	var result product.IngestResult
 	if err := json.Unmarshal(output.Bytes(), &result); err != nil {
 		t.Fatal(err)
 	}
-	if result.MaterialCount != 1 || result.Processed != 1 || result.EntityCount != 1 {
-		t.Fatalf("unexpected result: %#v", result)
+	if result.MaterialCount != 2 || result.Processed != 2 || result.EntityCount < 3 {
+		t.Fatalf("unexpected ingest result: %#v", result)
 	}
-	found, err := service.Query(context.Background(), "project for everyone", 10)
-	if err != nil || len(found.Nodes) != 1 || found.Nodes[0].Content != "" {
-		t.Fatalf("query did not return a content-free reference: %#v, %v", found, err)
+
+	// Both ingested Markdown content and Go symbols are queryable.
+	output.Reset()
+	if err := runCLI(ctx, service, []string{"query", "competitive moats"}, bytes.NewReader(nil), &output); err != nil {
+		t.Fatal(err)
 	}
-	explained, err := service.Explain(context.Background(), found.Nodes[0].ID)
-	if err != nil || explained.Graph == nil || explained.Graph.Node.Content != "A project for everyone." {
-		t.Fatalf("selected evidence missing: %#v, %v", explained, err)
+	if !strings.Contains(output.String(), "competitive moats") {
+		t.Fatalf("ingested markdown missing from query: %q", output.String())
+	}
+
+	output.Reset()
+	if err := runCLI(ctx, service, []string{"query", "Valuation"}, bytes.NewReader(nil), &output); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(output.String(), "Valuation()") {
+		t.Fatalf("ingested Go function missing from query: %q", output.String())
 	}
 }
 
@@ -90,7 +163,7 @@ func TestEmbedCLIBackfillsAllMissingNodes(t *testing.T) {
 	t.Setenv("PURPORY_OLLAMA_URL", server.URL)
 
 	ctx := context.Background()
-	service := openCLIService(t, t.TempDir(), filepath.Join(t.TempDir(), "purpory.db"), "demo")
+	service := openCLIService(t, filepath.Join(t.TempDir(), "purpory.db"), "demo")
 	for key, kind := range map[string]memory.Kind{"intent.one": memory.Decision, "knowledge.two": memory.Note} {
 		value := "project context"
 		if _, err := service.Remember(ctx, key, kind, &value, nil); err != nil {
@@ -111,7 +184,7 @@ func TestEmbedCLIBackfillsAllMissingNodes(t *testing.T) {
 }
 
 func TestModelSelectCLIAcceptsProvider(t *testing.T) {
-	service := openCLIService(t, t.TempDir(), filepath.Join(t.TempDir(), "purpory.db"), "demo")
+	service := openCLIService(t, filepath.Join(t.TempDir(), "purpory.db"), "demo")
 	var output bytes.Buffer
 	if err := runCLI(context.Background(), service, []string{"model", "select", "embedding", "openai", "text-embedding-3-small"}, bytes.NewReader(nil), &output); err != nil {
 		t.Fatal(err)
@@ -153,159 +226,9 @@ func TestProviderConfigurationCLIUsesEncryptedDatabaseWithoutAProject(t *testing
 	}
 }
 
-func TestPrepareCLIOptions(t *testing.T) {
-	root := t.TempDir()
-	service := openCLIService(t, root, filepath.Join(t.TempDir(), "purpory.db"), "demo")
-	value := "Use SQLite for local context."
-	if _, err := service.Remember(context.Background(), "decision.database", memory.Decision, &value, nil); err != nil {
-		t.Fatal(err)
-	}
-	var output bytes.Buffer
-	arguments := []string{"prepare", "--budget", "512", "--json", "decision.database"}
-	if err := runCLI(context.Background(), service, arguments, bytes.NewReader(nil), &output); err != nil {
-		t.Fatal(err)
-	}
-	var result product.PrepareResult
-	if err := json.Unmarshal(output.Bytes(), &result); err != nil {
-		t.Fatal(err)
-	}
-	if result.Action != "retrieve" || result.Hints == nil || len(result.Hints.Nodes) == 0 {
-		t.Fatalf("unexpected prepare result: %#v", result)
-	}
-}
-
-func TestExplainCLIAcceptsMultipleNodes(t *testing.T) {
-	ctx := context.Background()
-	service := openCLIService(t, t.TempDir(), filepath.Join(t.TempDir(), "purpory.db"), "demo")
-	for key, kind := range map[string]memory.Kind{"intent.one": memory.Decision, "knowledge.two": memory.Note} {
-		value := key + " content"
-		if _, err := service.Remember(ctx, key, kind, &value, nil); err != nil {
-			t.Fatal(err)
-		}
-	}
-	var output bytes.Buffer
-	if err := runCLI(ctx, service, []string{"explain", "--json", "intent.one", "knowledge.two"}, bytes.NewReader(nil), &output); err != nil {
-		t.Fatal(err)
-	}
-	var results []product.ExplainResult
-	if err := json.Unmarshal(output.Bytes(), &results); err != nil {
-		t.Fatal(err)
-	}
-	if len(results) != 2 || results[0].Memory == nil || results[0].Memory.Key != "intent.one" || results[1].Memory == nil || results[1].Memory.Key != "knowledge.two" {
-		t.Fatalf("unexpected explanations: %#v", results)
-	}
-}
-
-func TestExplorationCLIIsBoundedAndProgressive(t *testing.T) {
-	ctx := context.Background()
-	service := openCLIService(t, t.TempDir(), filepath.Join(t.TempDir(), "purpory.db"), "demo")
-	secret := strings.Repeat("selected evidence ", 2_000)
-	other := "neighbor content must stay unloaded"
-	for key, value := range map[string]string{"knowledge.selected": secret, "knowledge.other": other} {
-		value := value
-		if _, err := service.Remember(ctx, key, memory.Note, &value, nil); err != nil {
-			t.Fatal(err)
-		}
-	}
-
-	var output bytes.Buffer
-	if err := runCLI(ctx, service, []string{"query", "knowledge"}, bytes.NewReader(nil), &output); err != nil {
-		t.Fatal(err)
-	}
-	if output.Len() > queryCharacterBudget+1 || strings.Contains(output.String(), secret) || strings.Contains(output.String(), other) || !strings.Contains(output.String(), "CONTENT NOT LOADED") {
-		t.Fatalf("query leaked or exceeded its budget: %d bytes\n%s", output.Len(), output.String())
-	}
-	compactBytes := output.Len()
-	output.Reset()
-	if err := runCLI(ctx, service, []string{"query", "--json", "knowledge"}, bytes.NewReader(nil), &output); err != nil {
-		t.Fatal(err)
-	}
-	if output.Len() <= compactBytes || strings.Contains(output.String(), secret) || strings.Contains(output.String(), other) {
-		t.Fatalf("machine-readable query leaked content or was unexpectedly small: compact=%d json=%d", compactBytes, output.Len())
-	}
-	t.Logf("query delivery: %d bytes (~%d tokens), navigation JSON: %d bytes (~%d tokens)", compactBytes, (compactBytes+3)/4, output.Len(), (output.Len()+3)/4)
-
-	output.Reset()
-	if err := runCLI(ctx, service, []string{"explain", "knowledge.selected"}, bytes.NewReader(nil), &output); err != nil {
-		t.Fatal(err)
-	}
-	if len([]rune(output.String())) > evidenceCharBudget+1 || !strings.Contains(output.String(), "selected evidence") || !strings.Contains(output.String(), "[truncated;") {
-		t.Fatalf("explain did not return bounded selected evidence: %d runes", len([]rune(output.String())))
-	}
-}
-
-func TestAgentExplorationCLI(t *testing.T) {
-	ctx := context.Background()
-	service := openCLIService(t, t.TempDir(), filepath.Join(t.TempDir(), "purpory.db"), "demo")
-	value := "Stable knowledge."
-	if _, err := service.Remember(ctx, "knowledge.stable", memory.Note, &value, nil); err != nil {
-		t.Fatal(err)
-	}
-	var output bytes.Buffer
-	if err := runCLI(ctx, service, []string{"explore", "--session", "codex:cli", "on"}, bytes.NewReader(nil), &output); err != nil {
-		t.Fatal(err)
-	}
-	output.Reset()
-	if err := runCLI(ctx, service, []string{"explore", "--session", "codex:cli", "set", "--kind", "decision", "policy.cli", "Managed policy."}, bytes.NewReader(nil), &output); err != nil {
-		t.Fatal(err)
-	}
-	var created store.AgentChange
-	if err := json.Unmarshal(output.Bytes(), &created); err != nil || created.ID == 0 {
-		t.Fatalf("agent memory change missing: %#v %v", created, err)
-	}
-	current, err := service.Memory(ctx, "policy.cli")
-	if err != nil || current.Kind != memory.Decision {
-		t.Fatalf("agent memory kind was not preserved: %#v %v", current, err)
-	}
-	output.Reset()
-	if err := runCLI(ctx, service, []string{"explore", "--session", "codex:cli", "link", "knowledge.stable", "related_to", "policy.cli"}, bytes.NewReader(nil), &output); err != nil {
-		t.Fatal(err)
-	}
-	output.Reset()
-	if err := runCLI(ctx, service, []string{"explore", "--session", "codex:cli", "status"}, bytes.NewReader(nil), &output); err != nil {
-		t.Fatal(err)
-	}
-	var status product.ExplorationStatus
-	if err := json.Unmarshal(output.Bytes(), &status); err != nil || !status.Enabled || status.PendingChanges != 2 {
-		t.Fatalf("unexpected exploration status: %#v %v", status, err)
-	}
-	output.Reset()
-	if err := runCLI(ctx, service, []string{"explore", "--session", "codex:cli", "history"}, bytes.NewReader(nil), &output); err != nil {
-		t.Fatal(err)
-	}
-	var history []store.AgentChange
-	if err := json.Unmarshal(output.Bytes(), &history); err != nil || len(history) != 2 {
-		t.Fatalf("unexpected agent memory history: %#v %v", history, err)
-	}
-	output.Reset()
-	if err := runCLI(ctx, service, []string{"explore", "--session", "codex:cli", "rollback"}, bytes.NewReader(nil), &output); err != nil {
-		t.Fatal(err)
-	}
-	output.Reset()
-	if err := runCLI(ctx, service, []string{"explore", "--session", "codex:cli", "set", "knowledge.accepted", "Accepted."}, bytes.NewReader(nil), &output); err != nil {
-		t.Fatal(err)
-	}
-	output.Reset()
-	if err := runCLI(ctx, service, []string{"explore", "--session", "codex:cli", "checkpoint"}, bytes.NewReader(nil), &output); err != nil || strings.TrimSpace(output.String()) != "1" {
-		t.Fatalf("checkpoint failed: %q %v", output.String(), err)
-	}
-}
-
-func TestProgressiveRenderersDoNotLoadConnectedContent(t *testing.T) {
-	selected := graph.Node{ID: "knowledge:selected", Path: "knowledge.selected", Label: "Selected", Kind: graph.KindKnowledge, Owner: graph.OwnerDurable, State: graph.StateActive, Content: "selected evidence"}
-	connected := graph.Node{ID: "knowledge:connected", Path: "knowledge.connected", Label: "Connected", Kind: graph.KindKnowledge, Owner: graph.OwnerDurable, State: graph.StateActive, Content: "connected content must stay unloaded"}
-	edge := graph.Edge{SourceID: selected.ID, TargetID: connected.ID, Relation: "related_to"}
-	explanation := renderExplanations([]product.ExplainResult{{Graph: &graph.Explanation{Node: selected, Connections: []graph.Connection{{Direction: "out", Relation: edge.Relation, Node: connected}}}}})
-	path := renderPath(graph.Path{Nodes: []graph.Node{selected, connected}, Edges: []graph.Edge{edge}})
-	if !strings.Contains(explanation, selected.Content) || strings.Contains(explanation, connected.Content) || strings.Contains(path, selected.Content) || strings.Contains(path, connected.Content) {
-		t.Fatalf("progressive renderers loaded unopened content:\n%s\n%s", explanation, path)
-	}
-}
-
 func TestMemoryLifecycleCLI(t *testing.T) {
 	ctx := context.Background()
-	root := t.TempDir()
-	service := openCLIService(t, root, filepath.Join(t.TempDir(), "purpory.db"), "demo")
+	service := openCLIService(t, filepath.Join(t.TempDir(), "purpory.db"), "demo")
 	value := "first"
 	if _, err := service.Remember(ctx, "knowledge.demo", memory.Note, &value, nil); err != nil {
 		t.Fatal(err)

@@ -1,0 +1,122 @@
+package cli
+
+import (
+	"fmt"
+	"strconv"
+	"strings"
+
+	product "github.com/sehwan505/purpory/internal/app"
+	"github.com/sehwan505/purpory/internal/memory"
+)
+
+const (
+	defaultQueryLimit    = 5
+	maximumQueryLimit    = 20
+	queryCharacterBudget = 8_000
+	getCharacterBudget   = 12_000
+)
+
+func renderQuery(result product.QueryResult, limit int) string {
+	if len(result.Matches) == 0 {
+		return "No matching memories found."
+	}
+	lines := make([]string, 0, len(result.Matches)*4+2)
+	for index, match := range result.Matches {
+		if index == limit {
+			break
+		}
+		if index > 0 {
+			lines = append(lines, "")
+		}
+		title := match.Key
+		if title == "" {
+			title = match.Label
+		}
+		signals := make([]string, 0, len(match.Signals))
+		for _, signal := range match.Signals {
+			label := signal.Kind
+			if signal.Score != 0 {
+				label += " " + strconv.FormatFloat(signal.Score, 'f', 3, 64)
+			}
+			signals = append(signals, label)
+		}
+		lines = append(lines, fmt.Sprintf("%d. %s [%s] (%s)", index+1, oneLine(title), match.Kind, strings.Join(signals, ", ")))
+		if match.Value != "" {
+			lines = append(lines, "   "+snippet(match.Value, 320))
+		}
+		if match.Source != "" {
+			lines = append(lines, "   source: "+oneLine(match.Source))
+		}
+	}
+	return fitOutput(strings.Join(lines, "\n"), queryCharacterBudget)
+}
+
+func renderGet(result product.GetResult) string {
+	var lines []string
+	if result.Memory != nil {
+		item := result.Memory
+		lines = append(lines, fmt.Sprintf("%s [%s]", item.Key, item.Kind))
+		if item.Value != nil {
+			lines = append(lines, "value: "+*item.Value)
+		}
+		if item.Source != nil {
+			lines = append(lines, "source: "+*item.Source)
+		}
+		if len(result.Links) > 0 {
+			lines = append(lines, "links:")
+			for _, link := range result.Links {
+				lines = append(lines, fmt.Sprintf("  - %s --%s--> %s", link.FromKey, link.Relation, link.ToKey))
+			}
+		}
+		return fitOutput(strings.Join(lines, "\n"), getCharacterBudget)
+	}
+	if result.Node != nil {
+		node := result.Node
+		lines = append(lines, fmt.Sprintf("%s [%s]", oneLine(node.Label), node.Kind))
+		if node.MaterialURI != "" {
+			location := node.MaterialURI
+			if node.Locator != "" {
+				location += "#" + node.Locator
+			}
+			lines = append(lines, "source: "+oneLine(location))
+		}
+		if node.Content != "" {
+			lines = append(lines, "content:\n"+node.Content)
+		}
+		return fitOutput(strings.Join(lines, "\n"), getCharacterBudget)
+	}
+	return ""
+}
+
+func renderLinks(links []memory.Link) string {
+	if len(links) == 0 {
+		return "No links."
+	}
+	lines := make([]string, 0, len(links))
+	for _, link := range links {
+		lines = append(lines, fmt.Sprintf("%s --%s--> %s", link.FromKey, link.Relation, link.ToKey))
+	}
+	return strings.Join(lines, "\n")
+}
+
+func oneLine(value string) string {
+	return strings.Join(strings.Fields(value), " ")
+}
+
+func snippet(value string, limit int) string {
+	clean := oneLine(value)
+	runes := []rune(clean)
+	if len(runes) <= limit {
+		return clean
+	}
+	return string(runes[:limit]) + "…"
+}
+
+func fitOutput(value string, limit int) string {
+	runes := []rune(value)
+	if len(runes) <= limit {
+		return value
+	}
+	suffix := []rune("\n[truncated; use --json for the full result]")
+	return string(runes[:limit-len(suffix)]) + string(suffix)
+}

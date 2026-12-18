@@ -2,14 +2,11 @@ package cli
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"io"
-	"strings"
 
 	product "github.com/sehwan505/purpory/internal/app"
 	"github.com/sehwan505/purpory/internal/launch"
-	"github.com/sehwan505/purpory/internal/project"
 )
 
 func Run(arguments []string, input io.Reader, output, errorOutput io.Writer) int {
@@ -18,11 +15,7 @@ func Run(arguments []string, input io.Reader, output, errorOutput io.Writer) int
 		fmt.Fprintf(errorOutput, "purpory: %v\n", err)
 		return 2
 	}
-	if err := validateExpectedProject(config); err != nil {
-		fmt.Fprintf(errorOutput, "purpory: %v\n", err)
-		return 2
-	}
-	if len(config.Args) == 1 && (config.Args[0] == "help" || config.Args[0] == "--help" || config.Args[0] == "-h") {
+	if len(config.Args) == 0 || (len(config.Args) == 1 && (config.Args[0] == "help" || config.Args[0] == "--help" || config.Args[0] == "-h")) {
 		fmt.Fprintln(output, usage)
 		return 0
 	}
@@ -30,21 +23,14 @@ func Run(arguments []string, input io.Reader, output, errorOutput io.Writer) int
 		fmt.Fprintln(output, product.Version)
 		return 0
 	}
-	if len(config.Args) > 0 && config.Args[0] == "setup" {
-		if err := runSetupCommand(context.Background(), config, config.Args[1:], output); err != nil {
-			fmt.Fprintf(errorOutput, "purpory: %v\n", err)
-			return 1
-		}
-		return 0
-	}
-	if len(config.Args) > 0 && config.Args[0] == "project" {
+	if config.Args[0] == "project" {
 		if err := runProjectCommand(context.Background(), config, config.Args[1:], output); err != nil {
 			fmt.Fprintf(errorOutput, "purpory: %v\n", err)
 			return 1
 		}
 		return 0
 	}
-	if len(config.Args) > 0 && config.Args[0] == "maintenance" {
+	if config.Args[0] == "maintenance" {
 		if len(config.Args) != 1 {
 			fmt.Fprintln(errorOutput, "purpory: maintenance accepts no arguments")
 			return 2
@@ -72,12 +58,7 @@ func Run(arguments []string, input io.Reader, output, errorOutput io.Writer) int
 		}
 		return 0
 	}
-	var service *product.Service
-	if config.ExpectedProjectID != "" {
-		service, err = product.OpenExpectedProject(context.Background(), config.Root, config.DBPath, config.ExpectedProjectID)
-	} else {
-		service, err = product.Open(context.Background(), config.Root, config.DBPath, config.ProjectID)
-	}
+	service, err := product.Open(context.Background(), config.DBPath, config.ProjectID)
 	if err != nil {
 		fmt.Fprintf(errorOutput, "purpory: %v\n", err)
 		return 1
@@ -88,25 +69,4 @@ func Run(arguments []string, input io.Reader, output, errorOutput io.Writer) int
 		return 1
 	}
 	return 0
-}
-
-func validateExpectedProject(config launch.Config) error {
-	if !config.ExpectedProjectSet {
-		return nil
-	}
-	if strings.TrimSpace(config.ExpectedProjectID) == "" {
-		return errors.New("--expect-project requires a non-empty ID")
-	}
-	if config.ProjectSet || project.RequestedID(config.ProjectID) != "" {
-		return errors.New("--expect-project cannot be combined with --project or PURPORY_PROJECT_ID")
-	}
-	if len(config.Args) == 0 {
-		return errors.New("--expect-project requires remember, query, or explain")
-	}
-	switch config.Args[0] {
-	case "remember", "query", "explain":
-		return nil
-	default:
-		return errors.New("--expect-project supports only remember, query, and explain")
-	}
 }

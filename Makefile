@@ -4,7 +4,7 @@ install:
 	./install.sh --local
 
 product-eval:
-	go test ./internal/cli -run 'Test(SetupMakesProjectReady|ExplorationCLIIsBoundedAndProgressive|ProgressiveRenderersDoNotLoadConnectedContent)' -v
+	go test ./internal/cli -run 'Test(ProjectAddListUseRemoveAndSelectionPriority|RememberGetLinkAndQueryWorkflow|IngestOptionalDirectoryAndSingleFile)' -v
 
 uninstall:
 	./install.sh --uninstall

@@ -2,10 +2,10 @@ package store
 
 import (
 	"context"
-	"database/sql"
 	"errors"
 	"fmt"
 	"strings"
+	"unicode"
 
 	"github.com/sehwan505/purpory/internal/graph"
 	"github.com/sehwan505/purpory/internal/material"
@@ -70,109 +70,6 @@ func (s *Store) Knowledge(ctx context.Context, projectID string) ([]graph.Node, 
 	return nodes, claims, claimRows.Err()
 }
 
-func (s *Store) SaveLink(ctx context.Context, projectID string, link graph.Link) error {
-	link = graph.NormalizeLink(link)
-	if err := validateLink(link); err != nil {
-		return err
-	}
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return fmt.Errorf("save link: begin: %w", err)
-	}
-	defer tx.Rollback()
-	if _, err := saveGraphLink(ctx, tx, projectID, link, "explicit"); err != nil {
-		return err
-	}
-	if err := tx.Commit(); err != nil {
-		return fmt.Errorf("save link: commit: %w", err)
-	}
-	return nil
-}
-
-func linkKind(value string) bool {
-	return value == graph.KindIntent || value == graph.KindMaterial || value == graph.KindKnowledge || value == graph.KindReference
-}
-
-func validateLink(link graph.Link) error {
-	if !linkKind(link.SourceKind) || !linkKind(link.TargetKind) || strings.TrimSpace(link.SourceRef) == "" ||
-		strings.TrimSpace(link.TargetRef) == "" || strings.TrimSpace(link.Relation) == "" {
-		return errors.New("save link: valid kinds, references, and relation are required")
-	}
-	if link.SourceKind == link.TargetKind && link.SourceRef == link.TargetRef {
-		return errors.New("save link: self links are not supported")
-	}
-	if link.SourceKind == graph.KindIntent && link.TargetKind == graph.KindMaterial && !graph.IsIntentMaterialRelation(link.Relation) {
-		return errors.New("save link: unsupported intent to material relation")
-	}
-	if link.SourceKind == graph.KindIntent && link.TargetKind == graph.KindIntent && !graph.IsIntentIntentRelation(link.Relation) {
-		return errors.New("save link: unsupported intent to intent relation")
-	}
-	return nil
-}
-
-func saveGraphLink(ctx context.Context, database databaseRunner, projectID string, link graph.Link, provenance string) (string, error) {
-	link = graph.NormalizeLink(link)
-	sourceID, err := ensureGraphNode(ctx, database, projectID, link.SourceKind, link.SourceRef, provenance)
-	if err != nil {
-		return "", err
-	}
-	targetID, err := ensureGraphNode(ctx, database, projectID, link.TargetKind, link.TargetRef, provenance)
-	if err != nil {
-		return "", err
-	}
-	var owner, state string
-	err = database.QueryRowContext(ctx, `
-		SELECT owner, state FROM edges WHERE project_id = ? AND source_id = ? AND target_id = ? AND relation = ?
-	`, projectID, sourceID, targetID, link.Relation).Scan(&owner, &state)
-	switch {
-	case errors.Is(err, sql.ErrNoRows):
-		if _, err := database.ExecContext(ctx, `
-			INSERT INTO edges(project_id, source_id, target_id, relation, owner, provenance, state, created_at)
-			VALUES (?, ?, ?, ?, 'durable', ?, 'active', unixepoch())
-		`, projectID, sourceID, targetID, link.Relation, provenance); err != nil {
-			return "", fmt.Errorf("save link: insert edge: %w", err)
-		}
-		return "added", nil
-	case err != nil:
-		return "", fmt.Errorf("save link: load edge: %w", err)
-	case owner != graph.OwnerDurable || state != graph.StateActive:
-		if _, err := database.ExecContext(ctx, `
-			UPDATE edges SET owner = 'durable', provenance = ?, state = 'active',
-				created_at = CASE WHEN created_at = 0 THEN unixepoch() ELSE created_at END, retired_at = NULL
-			WHERE project_id = ? AND source_id = ? AND target_id = ? AND relation = ?
-		`, provenance, projectID, sourceID, targetID, link.Relation); err != nil {
-			return "", fmt.Errorf("save link: promote edge: %w", err)
-		}
-		if state == graph.StateRetired {
-			return "reactivated", nil
-		}
-		return "added", nil
-	default:
-		return "", nil
-	}
-}
-
-func ensureGraphNode(ctx context.Context, database databaseRunner, projectID, kind, ref, provenance string) (string, error) {
-	var id string
-	err := database.QueryRowContext(ctx, `
-		SELECT id FROM nodes WHERE project_id = ? AND kind = ? AND ref = ?
-	`, projectID, kind, ref).Scan(&id)
-	if err == nil {
-		return id, nil
-	}
-	if !errors.Is(err, sql.ErrNoRows) {
-		return "", fmt.Errorf("save link: resolve node: %w", err)
-	}
-	id = graph.ReferenceID(kind, ref)
-	if _, err := database.ExecContext(ctx, `
-		INSERT INTO nodes(project_id, id, label, kind, ref, owner, state, provenance)
-		VALUES (?, ?, ?, ?, ?, 'durable', 'missing', ?)
-	`, projectID, id, ref, kind, ref, provenance); err != nil {
-		return "", fmt.Errorf("save link: create missing node: %w", err)
-	}
-	return id, nil
-}
-
 func (s *Store) Graph(ctx context.Context, projectID string) ([]graph.Node, []graph.Edge, error) {
 	rows, err := s.db.QueryContext(ctx, `
 		SELECT id, label, kind, subkind, ref, owner, state, provenance, material_id, material_uri, locator, content
@@ -212,8 +109,7 @@ func (s *Store) Graph(ctx context.Context, projectID string) ([]graph.Node, []gr
 	return nodes, edges, edgeRows.Err()
 }
 
-// ReplaceKnowledge atomically publishes one complete project snapshot.
-// ponytail: rewrite the resolved snapshot; use per-Material writes when measured database time dominates updates.
+// ReplaceKnowledge atomically publishes one ingested snapshot while preserving durable memories.
 func (s *Store) ReplaceKnowledge(ctx context.Context, projectID string, materials []material.Material, nodes []graph.Node, claims []graph.Claim, edges []graph.Edge, revision int64) error {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -227,13 +123,21 @@ func (s *Store) ReplaceKnowledge(ctx context.Context, projectID string, material
 	if count, err := result.RowsAffected(); err != nil {
 		return err
 	} else if count != 1 {
-		return errors.New("replace knowledge: project changed during update; retry")
+		return errors.New("replace knowledge: project changed during ingest; retry")
 	}
 	if _, err := tx.ExecContext(ctx, `DELETE FROM edges WHERE project_id = ? AND owner = 'observed'`, projectID); err != nil {
 		return fmt.Errorf("replace knowledge: clear observed edges: %w", err)
 	}
 	if _, err := tx.ExecContext(ctx, `DELETE FROM claims WHERE project_id = ?`, projectID); err != nil {
 		return fmt.Errorf("replace knowledge: clear claims: %w", err)
+	}
+	if _, err := tx.ExecContext(ctx, `
+		DELETE FROM search_fts
+		WHERE project_id = ? AND node_id IN (
+			SELECT id FROM nodes WHERE project_id = ? AND owner = 'observed'
+		)
+	`, projectID, projectID); err != nil {
+		return fmt.Errorf("replace knowledge: clear observed fts: %w", err)
 	}
 	if _, err := tx.ExecContext(ctx, `
 		UPDATE nodes SET owner = 'durable', state = 'missing', provenance = 'durable-link',
@@ -276,6 +180,9 @@ func (s *Store) ReplaceKnowledge(ctx context.Context, projectID string, material
 		`, projectID, node.ID, node.Label, node.Kind, node.Subkind, ref, node.MaterialURI, node.MaterialID, node.MaterialURI, node.Locator, node.Content); err != nil {
 			return fmt.Errorf("replace knowledge: insert node: %w", err)
 		}
+		if err := upsertSearchFTSNode(ctx, tx, projectID, node.ID, node.Label, node.MaterialURI, node.Content); err != nil {
+			return err
+		}
 	}
 	for _, claim := range claims {
 		if _, err := tx.ExecContext(ctx, `
@@ -288,7 +195,7 @@ func (s *Store) ReplaceKnowledge(ctx context.Context, projectID string, material
 	for _, edge := range edges {
 		if _, err := tx.ExecContext(ctx, `
 			INSERT INTO edges(project_id, source_id, target_id, relation, owner, provenance, state, created_at)
-			VALUES (?, ?, ?, ?, 'observed', 'update', 'active', unixepoch()) ON CONFLICT DO NOTHING
+			VALUES (?, ?, ?, ?, 'observed', 'ingest', 'active', unixepoch()) ON CONFLICT DO NOTHING
 		`, projectID, edge.SourceID, edge.TargetID, edge.Relation); err != nil {
 			return fmt.Errorf("replace knowledge: insert edge: %w", err)
 		}
@@ -314,4 +221,78 @@ func (s *Store) KnowledgeRevision(ctx context.Context, projectID string) (int64,
 		return 0, fmt.Errorf("load knowledge revision: %w", err)
 	}
 	return revision, nil
+}
+
+func upsertSearchFTSNode(ctx context.Context, database databaseRunner, projectID, nodeID, label, source, content string) error {
+	if err := deleteSearchFTSNode(ctx, database, projectID, nodeID); err != nil {
+		return err
+	}
+	if _, err := database.ExecContext(ctx, `
+		INSERT INTO search_fts (project_id, node_id, label, source, content)
+		VALUES (?, ?, ?, ?, ?)
+	`, projectID, nodeID, label, source, content); err != nil {
+		return fmt.Errorf("update fts index: %w", err)
+	}
+	return nil
+}
+
+func deleteSearchFTSNode(ctx context.Context, database databaseRunner, projectID, nodeID string) error {
+	if _, err := database.ExecContext(ctx, `
+		DELETE FROM search_fts WHERE project_id = ? AND node_id = ?
+	`, projectID, nodeID); err != nil {
+		return fmt.Errorf("delete fts index: %w", err)
+	}
+	return nil
+}
+
+func (s *Store) SearchFTS(ctx context.Context, projectID, query string, limit int) ([]string, error) {
+	match := ftsQuery(query)
+	if match == "" {
+		return nil, nil
+	}
+	if limit <= 0 {
+		limit = 20
+	}
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT node_id FROM search_fts
+		WHERE project_id = ? AND search_fts MATCH ?
+		ORDER BY bm25(search_fts), node_id
+		LIMIT ?
+	`, projectID, match, limit)
+	if err != nil {
+		return nil, fmt.Errorf("search fts: %w", err)
+	}
+	defer rows.Close()
+	var ids []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, fmt.Errorf("search fts: scan: %w", err)
+		}
+		ids = append(ids, id)
+	}
+	return ids, rows.Err()
+}
+
+func ftsQuery(raw string) string {
+	tokens := strings.FieldsFunc(strings.TrimSpace(raw), func(r rune) bool {
+		return !unicode.IsLetter(r) && !unicode.IsNumber(r)
+	})
+	if len(tokens) == 0 {
+		return ""
+	}
+	seen := map[string]bool{}
+	parts := make([]string, 0, len(tokens))
+	for _, token := range tokens {
+		lower := strings.ToLower(token)
+		if seen[lower] {
+			continue
+		}
+		seen[lower] = true
+		parts = append(parts, `"`+strings.ReplaceAll(token, `"`, `""`)+`"*`)
+		if len(parts) == 12 {
+			break
+		}
+	}
+	return strings.Join(parts, " OR ")
 }

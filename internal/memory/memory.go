@@ -1,4 +1,4 @@
-// Package memory defines durable project memory and its validation rules.
+// Package memory defines durable project memory, simple links, and validation rules.
 package memory
 
 import (
@@ -16,6 +16,8 @@ const (
 	Note      Kind = "note"
 	Decision  Kind = "decision"
 	Reference Kind = "reference"
+
+	DefaultLinkRelation = "related_to"
 )
 
 func (k Kind) NodeKind() string {
@@ -54,19 +56,11 @@ type Version struct {
 	CreatedAt string  `json:"createdAt"`
 }
 
-type Review struct {
-	ID              int64  `json:"id"`
-	ProjectID       string `json:"projectId"`
-	Key             string `json:"key"`
-	Status          string `json:"status"`
-	SourceType      string `json:"sourceType"`
-	SourceID        string `json:"sourceId"`
-	ContentHash     string `json:"contentHash"`
-	Reason          string `json:"reason"`
-	Outcome         string `json:"outcome,omitempty"`
-	ResultVersionID *int64 `json:"resultVersionId,omitempty"`
-	CreatedAt       string `json:"createdAt"`
-	ResolvedAt      string `json:"resolvedAt,omitempty"`
+type Link struct {
+	FromKey   string `json:"fromKey"`
+	ToKey     string `json:"toKey"`
+	Relation  string `json:"relation"`
+	CreatedAt string `json:"createdAt,omitempty"`
 }
 
 type BatchChange struct {
@@ -121,8 +115,8 @@ func New(projectID, key string, kind Kind, value, source *string) (Memory, error
 	if kind != Note && kind != Decision && kind != Reference {
 		return Memory{}, errors.New("validate memory: unsupported kind")
 	}
-	if (value == nil) == (source == nil) {
-		return Memory{}, errors.New("validate memory: exactly one of value or source is required")
+	if value == nil && source == nil {
+		return Memory{}, errors.New("validate memory: at least one of value or source is required")
 	}
 	if value != nil {
 		normalized := strings.TrimSpace(*value)
@@ -156,6 +150,28 @@ func ValidateKey(key string) (string, error) {
 		return "", errors.New("validate memory: key must be a dot-separated address using letters, numbers, dashes, or underscores")
 	}
 	return key, nil
+}
+
+func ValidateLink(fromKey, toKey, relation string) (Link, error) {
+	from, err := ValidateKey(fromKey)
+	if err != nil {
+		return Link{}, err
+	}
+	to, err := ValidateKey(toKey)
+	if err != nil {
+		return Link{}, err
+	}
+	if from == to {
+		return Link{}, errors.New("validate link: self links are not supported")
+	}
+	relation = strings.TrimSpace(relation)
+	if relation == "" {
+		relation = DefaultLinkRelation
+	}
+	if len(relation) > 64 {
+		return Link{}, errors.New("validate link: relation must be at most 64 characters")
+	}
+	return Link{FromKey: from, ToKey: to, Relation: relation}, nil
 }
 
 func text(value *string) string {

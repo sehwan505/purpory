@@ -71,6 +71,9 @@ func saveMemory(ctx context.Context, database databaseRunner, value memory.Memor
 		if _, err := database.ExecContext(ctx, `DELETE FROM embeddings WHERE project_id = ? AND node_id = ?`, value.ProjectID, oldNodeID); err != nil {
 			return SaveResult{}, fmt.Errorf("save memory: replace embedding kind: %w", err)
 		}
+		if err := deleteSearchFTSNode(ctx, database, value.ProjectID, oldNodeID); err != nil {
+			return SaveResult{}, err
+		}
 	}
 	if err := upsertMemoryNode(ctx, database, value); err != nil {
 		return SaveResult{}, err
@@ -96,17 +99,22 @@ func upsertMemoryNode(ctx context.Context, database databaseRunner, value memory
 	} else if value.Source != nil {
 		content = *value.Source
 	}
+	source := ""
+	if value.Source != nil {
+		source = *value.Source
+	}
 	kind := value.Kind.NodeKind()
+	nodeID := graph.ReferenceID(kind, value.Key)
 	if _, err := database.ExecContext(ctx, `
-		INSERT INTO nodes(project_id, id, label, kind, subkind, ref, owner, state, provenance, content)
-		VALUES (?, ?, ?, ?, ?, ?, 'durable', 'active', 'memory', ?)
+		INSERT INTO nodes(project_id, id, label, kind, subkind, ref, owner, state, provenance, material_uri, content)
+		VALUES (?, ?, ?, ?, ?, ?, 'durable', 'active', 'memory', ?, ?)
 		ON CONFLICT(project_id, id) DO UPDATE SET
 			label=excluded.label, kind=excluded.kind, subkind=excluded.subkind, ref=excluded.ref,
-			owner='durable', state='active', provenance='memory', content=excluded.content
-	`, value.ProjectID, graph.ReferenceID(kind, value.Key), value.Key, kind, value.Kind, value.Key, content); err != nil {
+			owner='durable', state='active', provenance='memory', material_uri=excluded.material_uri, content=excluded.content
+	`, value.ProjectID, nodeID, value.Key, kind, value.Kind, value.Key, source, content); err != nil {
 		return fmt.Errorf("save memory: upsert graph node: %w", err)
 	}
-	return nil
+	return upsertSearchFTSNode(ctx, database, value.ProjectID, nodeID, value.Key, source, content)
 }
 
 func (s *Store) Memory(ctx context.Context, projectID, key string) (memory.Memory, error) {

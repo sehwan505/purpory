@@ -8,27 +8,17 @@ import (
 	"github.com/sehwan505/purpory/internal/memory"
 )
 
-func TestContextAndMemoryLifecycle(t *testing.T) {
+func TestMemoryLifecycle(t *testing.T) {
 	ctx := context.Background()
-	root := t.TempDir()
-	service := openTestService(t, root, filepath.Join(t.TempDir(), "purpory.db"), "demo")
+	service := openTestService(t, filepath.Join(t.TempDir(), "purpory.db"), "demo")
 
 	value := "Deploy from the release workflow."
 	created, err := service.Remember(ctx, "knowledge.deploy", memory.Note, &value, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-
-	review, err := service.CreateNeedsReview(ctx, "knowledge.deploy", "document", "runbook", "abc123", "Runbook changed")
-	if err != nil {
-		t.Fatal(err)
-	}
 	if confirmed, err := service.ConfirmMemory(ctx, "knowledge.deploy"); err != nil || !confirmed {
 		t.Fatalf("memory was not confirmed: %v %v", confirmed, err)
-	}
-	reviews, err := service.NeedsReviews(ctx, "resolved")
-	if err != nil || len(reviews) != 1 || reviews[0].ID != review.ID || reviews[0].Outcome != "keep" {
-		t.Fatalf("review was not resolved by confirmation: %#v %v", reviews, err)
 	}
 
 	changed := "Deploy only from tagged releases."

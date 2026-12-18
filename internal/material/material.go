@@ -1,8 +1,7 @@
-// Package material discovers the inputs that make up a project.
+// Package material discovers local files for optional project ingestion.
 package material
 
 import (
-	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -11,7 +10,6 @@ import (
 	"io/fs"
 	"mime"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -19,7 +17,7 @@ import (
 
 var ignoredDirectories = map[string]bool{
 	".git": true, ".idea": true, ".vscode": true, "build": true, "dist": true,
-	"node_modules": true, "purpory-out": true, "vendor": true, "wailsjs": true,
+	"node_modules": true, "purpory-out": true, "vendor": true,
 }
 
 var mediaTypes = map[string]string{
@@ -46,7 +44,46 @@ type Changes struct {
 	Unchanged int `json:"unchanged"`
 }
 
-// Discover catalogs local files without assuming that a project contains code or Git.
+// DiscoverPath catalogs a local directory or a single regular file without
+// inspecting Git metadata or parent directories.
+func DiscoverPath(ctx context.Context, target string) (string, []Material, error) {
+	if strings.TrimSpace(target) == "" {
+		return "", nil, fmt.Errorf("discover materials: path is empty")
+	}
+	absolute, err := filepath.Abs(target)
+	if err != nil {
+		return "", nil, fmt.Errorf("discover materials: resolve path: %w", err)
+	}
+	resolved, err := filepath.EvalSymlinks(absolute)
+	if err != nil {
+		return "", nil, fmt.Errorf("discover materials: resolve path: %w", err)
+	}
+	info, err := os.Stat(resolved)
+	if err != nil {
+		return "", nil, fmt.Errorf("discover materials: inspect path: %w", err)
+	}
+	if !info.IsDir() {
+		if !info.Mode().IsRegular() {
+			return "", nil, fmt.Errorf("discover materials: unsupported file type %q", target)
+		}
+		root := filepath.Dir(resolved)
+		if IgnorePath(root, resolved) {
+			return root, nil, nil
+		}
+		item, err := catalog(ctx, resolved, filepath.ToSlash(filepath.Base(resolved)))
+		if err != nil {
+			return "", nil, err
+		}
+		return root, []Material{item}, nil
+	}
+	materials, err := Discover(ctx, resolved)
+	if err != nil {
+		return "", nil, err
+	}
+	return resolved, materials, nil
+}
+
+// Discover catalogs local files under root using plain directory walking.
 func Discover(ctx context.Context, root string) ([]Material, error) {
 	var materials []Material
 	err := filepath.WalkDir(root, func(path string, entry fs.DirEntry, walkErr error) error {
@@ -78,44 +115,6 @@ func Discover(ctx context.Context, root string) ([]Material, error) {
 	})
 	if err != nil {
 		return nil, fmt.Errorf("discover materials: %w", err)
-	}
-	sort.Slice(materials, func(i, j int) bool { return materials[i].URI < materials[j].URI })
-	return materials, nil
-}
-
-// DiscoverGit catalogs tracked and untracked files using Git's own ignore rules.
-// Git remains an optional adapter; ordinary folders continue to use Discover.
-func DiscoverGit(ctx context.Context, root string) ([]Material, error) {
-	command := exec.CommandContext(ctx, "git", "-C", root, "ls-files", "--cached", "--others", "--exclude-standard", "-z")
-	output, err := command.Output()
-	if err != nil {
-		return nil, fmt.Errorf("discover git materials: %w", err)
-	}
-	var materials []Material
-	for _, encoded := range bytes.Split(output, []byte{0}) {
-		if len(encoded) == 0 {
-			continue
-		}
-		relative := filepath.ToSlash(string(encoded))
-		path := filepath.Join(root, filepath.FromSlash(relative))
-		if IgnorePath(root, path) {
-			continue
-		}
-		info, err := os.Lstat(path)
-		if os.IsNotExist(err) {
-			continue // A tracked file may have been deleted from the working tree.
-		}
-		if err != nil {
-			return nil, fmt.Errorf("discover material %s: %w", relative, err)
-		}
-		if !info.Mode().IsRegular() {
-			continue
-		}
-		value, err := catalog(ctx, path, relative)
-		if err != nil {
-			return nil, err
-		}
-		materials = append(materials, value)
 	}
 	sort.Slice(materials, func(i, j int) bool { return materials[i].URI < materials[j].URI })
 	return materials, nil
@@ -168,24 +167,8 @@ func Diff(previous, current []Material) (Changes, []Material) {
 	return changes, changed
 }
 
-// Scope prevents equal relative paths in different Resources from colliding.
-func Scope(resourceID string, values []Material) {
-	for index := range values {
-		values[index].URI = "resource:" + resourceID + "/" + values[index].URI
-		values[index].ID = stableID(values[index].URI)
-	}
-}
-
 func RelativePath(value Material) (string, error) {
-	uri := value.URI
-	if strings.HasPrefix(uri, "resource:") {
-		_, scoped, found := strings.Cut(uri, "/")
-		if !found {
-			return "", fmt.Errorf("material path: unsupported URI %q", value.URI)
-		}
-		uri = scoped
-	}
-	relative, found := strings.CutPrefix(uri, "file:")
+	relative, found := strings.CutPrefix(value.URI, "file:")
 	if !found || relative == "" || filepath.IsAbs(relative) {
 		return "", fmt.Errorf("material path: unsupported URI %q", value.URI)
 	}

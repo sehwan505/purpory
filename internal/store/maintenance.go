@@ -6,12 +6,11 @@ import (
 )
 
 type MaintenanceResult struct {
-	OrphanEmbeddings       int64 `json:"orphanEmbeddings"`
-	PrunedMemoryVersions   int64 `json:"prunedMemoryVersions"`
-	PrunedNavigationEvents int64 `json:"prunedNavigationEvents"`
-	BytesBefore            int64 `json:"bytesBefore"`
-	BytesAfter             int64 `json:"bytesAfter"`
-	BytesReclaimed         int64 `json:"bytesReclaimed"`
+	OrphanEmbeddings     int64 `json:"orphanEmbeddings"`
+	PrunedMemoryVersions int64 `json:"prunedMemoryVersions"`
+	BytesBefore          int64 `json:"bytesBefore"`
+	BytesAfter           int64 `json:"bytesAfter"`
+	BytesReclaimed       int64 `json:"bytesReclaimed"`
 }
 
 // Maintain bounds repeated history, removes orphan vectors, and compacts SQLite.
@@ -41,38 +40,25 @@ func (s *Store) Maintain(ctx context.Context, keep int) (MaintenanceResult, erro
 		return count, nil
 	}
 	result.OrphanEmbeddings, err = remove("orphan embeddings", `
-			DELETE FROM embeddings
-			WHERE NOT EXISTS (
-				SELECT 1 FROM nodes
-				WHERE nodes.project_id = embeddings.project_id AND nodes.id = embeddings.node_id
-			)
-		`)
+		DELETE FROM embeddings
+		WHERE NOT EXISTS (
+			SELECT 1 FROM nodes
+			WHERE nodes.project_id = embeddings.project_id AND nodes.id = embeddings.node_id
+		)
+	`)
 	if err != nil {
 		return MaintenanceResult{}, err
 	}
 	result.PrunedMemoryVersions, err = remove("memory versions", `
-			DELETE FROM memory_versions WHERE id IN (
-				SELECT id FROM (
-					SELECT id,
-						row_number() OVER (PARTITION BY project_id, key ORDER BY id DESC) AS newest,
-						row_number() OVER (PARTITION BY project_id, key ORDER BY id ASC) AS oldest
-					FROM memory_versions
-				) WHERE newest > ? AND oldest > 1
-			) AND id NOT IN (
-				SELECT result_version_id FROM needs_reviews WHERE result_version_id IS NOT NULL
-			)
-		`, keep-1)
-	if err != nil {
-		return MaintenanceResult{}, err
-	}
-	result.PrunedNavigationEvents, err = remove("navigation events", `
-			DELETE FROM navigation_events WHERE id IN (
-				SELECT id FROM (
-					SELECT id, row_number() OVER (PARTITION BY project_id, session_id ORDER BY id DESC) AS position
-					FROM navigation_events
-				) WHERE position > ?
-			)
-		`, keep)
+		DELETE FROM memory_versions WHERE id IN (
+			SELECT id FROM (
+				SELECT id,
+					row_number() OVER (PARTITION BY project_id, key ORDER BY id DESC) AS newest,
+					row_number() OVER (PARTITION BY project_id, key ORDER BY id ASC) AS oldest
+				FROM memory_versions
+			) WHERE newest > ? AND oldest > 1
+		)
+	`, keep-1)
 	if err != nil {
 		return MaintenanceResult{}, err
 	}

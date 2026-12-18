@@ -1,4 +1,4 @@
-// Package graph defines the structural graph shared by indexing and retrieval.
+// Package graph defines the structural graph shared by memory links, optional ingestion, and retrieval.
 package graph
 
 import "strings"
@@ -26,15 +26,6 @@ const (
 
 // ReferenceID is stable within a project and keeps graph identities inspectable.
 func ReferenceID(kind, ref string) string { return kind + ":" + ref }
-
-func IsIntentMaterialRelation(value string) bool {
-	return value == RelationAppliesTo || value == RelationRealizedBy ||
-		value == RelationVerifiedBy || value == RelationContradictedBy
-}
-
-func IsIntentIntentRelation(value string) bool {
-	return value == RelationRefines || value == RelationDependsOn || value == RelationConflictsWith
-}
 
 type Node struct {
 	ID          string `json:"id"`
@@ -79,41 +70,4 @@ type Claim struct {
 	TargetID    string `json:"targetId,omitempty"`
 	TargetLabel string `json:"target,omitempty"`
 	Relation    string `json:"relation"`
-}
-
-// Link is a requested durable connection. Stores resolve it into physical nodes
-// and an edge before commit.
-type Link struct {
-	SourceKind string `json:"sourceKind"`
-	SourceRef  string `json:"sourceRef"`
-	Relation   string `json:"relation"`
-	TargetKind string `json:"targetKind"`
-	TargetRef  string `json:"targetRef"`
-}
-
-// NormalizeLink stores symmetric Intent relationships in one deterministic direction.
-func NormalizeLink(link Link) Link {
-	if link.SourceKind == KindIntent && link.TargetKind == KindIntent && link.Relation == RelationConflictsWith && link.SourceRef > link.TargetRef {
-		link.SourceKind, link.TargetKind = link.TargetKind, link.SourceKind
-		link.SourceRef, link.TargetRef = link.TargetRef, link.SourceRef
-	}
-	return link
-}
-
-type Connection struct {
-	Direction string `json:"direction"`
-	Relation  string `json:"relation"`
-	Node      Node   `json:"node"`
-}
-
-type Explanation struct {
-	Node        Node         `json:"node"`
-	Connections []Connection `json:"connections"`
-	Paths       []string     `json:"paths,omitempty"`
-}
-
-type Path struct {
-	Nodes      []Node   `json:"nodes"`
-	Edges      []Edge   `json:"edges"`
-	TopicPaths []string `json:"topicPaths,omitempty"`
 }

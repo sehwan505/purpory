@@ -5,24 +5,31 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
-	"path/filepath"
 	"strings"
 
 	"github.com/sehwan505/purpory/internal/project"
 )
 
+const defaultProjectSetting = "default.project"
+
 func (s *Store) SaveProject(ctx context.Context, value project.Project) error {
-	if strings.TrimSpace(value.ID) == "" || strings.TrimSpace(value.Name) == "" {
-		return errors.New("save project: id and name are required")
+	id, err := project.ValidateID(value.ID)
+	if err != nil {
+		return fmt.Errorf("save project: %w", err)
 	}
-	_, err := s.db.ExecContext(ctx, `
-		INSERT INTO projects (id, name, root, registered) VALUES (?, ?, ?, 1)
+	name := strings.TrimSpace(value.Name)
+	if name == "" {
+		name = id
+	}
+	description := strings.TrimSpace(value.Description)
+	_, err = s.db.ExecContext(ctx, `
+		INSERT INTO projects (id, name, root, description, registered) VALUES (?, ?, '', ?, 1)
 		ON CONFLICT(id) DO UPDATE SET
 			name = excluded.name,
-			root = excluded.root,
+			description = excluded.description,
 			registered = 1,
 			updated_at = unixepoch()
-	`, value.ID, value.Name, value.Root)
+	`, id, name, description)
 	if err != nil {
 		return fmt.Errorf("save project: %w", err)
 	}
@@ -32,8 +39,8 @@ func (s *Store) SaveProject(ctx context.Context, value project.Project) error {
 func (s *Store) Project(ctx context.Context, id string) (project.Project, error) {
 	var value project.Project
 	err := s.db.QueryRowContext(ctx,
-		"SELECT id, name, root FROM projects WHERE id = ? AND registered = 1", id,
-	).Scan(&value.ID, &value.Name, &value.Root)
+		"SELECT id, name, description FROM projects WHERE id = ? AND registered = 1", strings.TrimSpace(id),
+	).Scan(&value.ID, &value.Name, &value.Description)
 	if err != nil {
 		return project.Project{}, fmt.Errorf("load project: %w", err)
 	}
@@ -41,7 +48,7 @@ func (s *Store) Project(ctx context.Context, id string) (project.Project, error)
 }
 
 func (s *Store) Projects(ctx context.Context) ([]project.Project, error) {
-	rows, err := s.db.QueryContext(ctx, "SELECT id, name, root FROM projects WHERE registered = 1 ORDER BY updated_at DESC, created_at DESC, id")
+	rows, err := s.db.QueryContext(ctx, "SELECT id, name, description FROM projects WHERE registered = 1 ORDER BY updated_at DESC, created_at DESC, id")
 	if err != nil {
 		return nil, fmt.Errorf("list projects: %w", err)
 	}
@@ -49,7 +56,7 @@ func (s *Store) Projects(ctx context.Context) ([]project.Project, error) {
 	var values []project.Project
 	for rows.Next() {
 		var value project.Project
-		if err := rows.Scan(&value.ID, &value.Name, &value.Root); err != nil {
+		if err := rows.Scan(&value.ID, &value.Name, &value.Description); err != nil {
 			return nil, fmt.Errorf("list projects: scan: %w", err)
 		}
 		values = append(values, value)
@@ -58,15 +65,54 @@ func (s *Store) Projects(ctx context.Context) ([]project.Project, error) {
 }
 
 func (s *Store) RemoveProject(ctx context.Context, id string) (bool, error) {
-	result, err := s.db.ExecContext(ctx, "UPDATE projects SET registered = 0, updated_at = unixepoch() WHERE id = ? AND registered = 1", strings.TrimSpace(id))
+	id = strings.TrimSpace(id)
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return false, fmt.Errorf("remove project: begin: %w", err)
+	}
+	defer tx.Rollback()
+	result, err := tx.ExecContext(ctx, "UPDATE projects SET registered = 0, updated_at = unixepoch() WHERE id = ? AND registered = 1", id)
 	if err != nil {
 		return false, fmt.Errorf("remove project: %w", err)
 	}
 	changed, err := result.RowsAffected()
-	return changed > 0, err
+	if err != nil {
+		return false, fmt.Errorf("remove project: result: %w", err)
+	}
+	if changed > 0 {
+		if _, err := tx.ExecContext(ctx, "DELETE FROM settings WHERE key = ? AND value = ?", defaultProjectSetting, id); err != nil {
+			return false, fmt.Errorf("remove project: clear default: %w", err)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return false, fmt.Errorf("remove project: commit: %w", err)
+	}
+	return changed > 0, nil
 }
 
-func (s *Store) ProjectForWorkspace(ctx context.Context, current project.Workspace, explicitID string) (project.Project, error) {
+func (s *Store) DefaultProject(ctx context.Context) (string, error) {
+	value, found, err := s.Setting(ctx, defaultProjectSetting)
+	if err != nil || !found {
+		return "", err
+	}
+	return value, nil
+}
+
+func (s *Store) SetDefaultProject(ctx context.Context, id string) (project.Project, error) {
+	selected, err := s.Project(ctx, id)
+	if errors.Is(err, sql.ErrNoRows) {
+		return project.Project{}, fmt.Errorf("%w: %s", project.ErrNotRegistered, strings.TrimSpace(id))
+	}
+	if err != nil {
+		return project.Project{}, err
+	}
+	if err := s.SaveSetting(ctx, defaultProjectSetting, selected.ID); err != nil {
+		return project.Project{}, err
+	}
+	return selected, nil
+}
+
+func (s *Store) ResolveProject(ctx context.Context, explicitID string) (project.Project, error) {
 	if id := strings.TrimSpace(explicitID); id != "" {
 		value, err := s.Project(ctx, id)
 		if errors.Is(err, sql.ErrNoRows) {
@@ -74,97 +120,29 @@ func (s *Store) ProjectForWorkspace(ctx context.Context, current project.Workspa
 		}
 		return value, err
 	}
+	defaultID, err := s.DefaultProject(ctx)
+	if err != nil {
+		return project.Project{}, err
+	}
+	if defaultID != "" {
+		value, err := s.Project(ctx, defaultID)
+		if err == nil {
+			return value, nil
+		}
+		if !errors.Is(err, sql.ErrNoRows) {
+			return project.Project{}, err
+		}
+	}
 	registered, err := s.Projects(ctx)
 	if err != nil {
 		return project.Project{}, err
 	}
-	resourceMatches := map[string]project.Project{}
-	for _, resource := range current.Resources {
-		rows, err := s.db.QueryContext(ctx, `
-			SELECT p.id, p.name, p.root
-			FROM projects p
-			JOIN resources r ON r.project_id = p.id
-			WHERE p.registered = 1 AND r.provider = ? AND r.identity = ?
-		`, resource.Provider, resource.Identity)
-		if err != nil {
-			return project.Project{}, fmt.Errorf("resolve project: resources: %w", err)
-		}
-		for rows.Next() {
-			var candidate project.Project
-			if err := rows.Scan(&candidate.ID, &candidate.Name, &candidate.Root); err != nil {
-				rows.Close()
-				return project.Project{}, fmt.Errorf("resolve project: scan: %w", err)
-			}
-			resourceMatches[candidate.ID] = candidate
-		}
-		if err := rows.Close(); err != nil {
-			return project.Project{}, fmt.Errorf("resolve project: close: %w", err)
-		}
+	switch len(registered) {
+	case 0:
+		return project.Project{}, fmt.Errorf("%w: run `purpory project add <ID>`", project.ErrNotRegistered)
+	case 1:
+		return registered[0], nil
+	default:
+		return project.Project{}, project.ErrAmbiguous
 	}
-	if len(resourceMatches) > 0 {
-		pathMatches := map[string]project.Project{}
-		longest := 0
-		for id, candidate := range resourceMatches {
-			if strings.TrimSpace(candidate.Root) == "" {
-				continue
-			}
-			if !pathWithin(current.Project.Root, candidate.Root) {
-				continue
-			}
-			length := len(filepath.Clean(candidate.Root))
-			if length > longest {
-				pathMatches = map[string]project.Project{}
-				longest = length
-			}
-			if length == longest {
-				pathMatches[id] = candidate
-			}
-		}
-		if len(pathMatches) > 0 {
-			return oneProject(pathMatches)
-		}
-		return oneProject(resourceMatches)
-	}
-	pathMatches := map[string]project.Project{}
-	longest := 0
-	for _, candidate := range registered {
-		if strings.TrimSpace(candidate.Root) == "" {
-			continue
-		}
-		if !pathWithin(current.Project.Root, candidate.Root) {
-			continue
-		}
-		length := len(filepath.Clean(candidate.Root))
-		if length > longest {
-			pathMatches = map[string]project.Project{}
-			longest = length
-		}
-		if length == longest {
-			pathMatches[candidate.ID] = candidate
-		}
-	}
-	if len(pathMatches) == 0 {
-		return project.Project{}, fmt.Errorf("%w: run `purpory project add .`", project.ErrNotRegistered)
-	}
-	return oneProject(pathMatches)
-}
-
-func oneProject(matches map[string]project.Project) (project.Project, error) {
-	if len(matches) > 1 {
-		return project.Project{}, fmt.Errorf("%w: use --project ID", project.ErrAmbiguous)
-	}
-	for _, match := range matches {
-		return match, nil
-	}
-	return project.Project{}, project.ErrNotRegistered
-}
-
-func pathWithin(path, root string) bool {
-	path, pathErr := filepath.Abs(path)
-	root, rootErr := filepath.Abs(root)
-	if pathErr != nil || rootErr != nil {
-		return false
-	}
-	relative, err := filepath.Rel(root, path)
-	return err == nil && relative != ".." && !strings.HasPrefix(relative, ".."+string(filepath.Separator))
 }

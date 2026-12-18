@@ -2,22 +2,7 @@ package graph
 
 import "testing"
 
-func TestIntentIntentRelationsAreDefined(t *testing.T) {
-	for _, relation := range []string{RelationRefines, RelationDependsOn, RelationConflictsWith} {
-		if !IsIntentIntentRelation(relation) {
-			t.Fatalf("intent relation %q is not defined", relation)
-		}
-	}
-	if IsIntentIntentRelation("related_to") {
-		t.Fatal("undefined intent relation was accepted")
-	}
-}
-
-func TestConflictLinkHasOneDeterministicDirection(t *testing.T) {
-	link := NormalizeLink(Link{SourceKind: KindIntent, SourceRef: "z.intent", Relation: RelationConflictsWith, TargetKind: KindIntent, TargetRef: "a.intent"})
-	if link.SourceRef != "a.intent" || link.TargetRef != "z.intent" {
-		t.Fatalf("conflict link was not normalized: %#v", link)
-	}
+func TestConflictRelationHasSymmetricWeight(t *testing.T) {
 	if transitionWeight(RelationConflictsWith, true) != transitionWeight(RelationConflictsWith, false) {
 		t.Fatal("symmetric conflict relation has directional retrieval weight")
 	}

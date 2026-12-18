@@ -4,93 +4,52 @@ import (
 	"context"
 	"errors"
 	"flag"
-	"fmt"
 	"io"
 
 	product "github.com/sehwan505/purpory/internal/app"
 	"github.com/sehwan505/purpory/internal/launch"
-	"github.com/sehwan505/purpory/internal/store"
 )
 
-func runSetupCommand(ctx context.Context, config launch.Config, arguments []string, output io.Writer) error {
-	flags := flag.NewFlagSet("setup", flag.ContinueOnError)
-	flags.SetOutput(output)
-	id := flags.String("id", config.ProjectID, "project ID")
-	name := flags.String("name", "", "project name")
-	jsonOutput := flags.Bool("json", false, "write the setup result as JSON")
-	if err := flags.Parse(arguments); err != nil {
-		return err
-	}
-	if flags.NArg() > 1 {
-		return errors.New("setup accepts at most one project path")
-	}
-	root := config.Root
-	if flags.NArg() == 1 {
-		root = flags.Arg(0)
-	}
-	registered, err := product.RegisterProject(ctx, root, config.DBPath, *id, *name)
-	if err != nil {
-		return err
-	}
-	service, err := product.Open(ctx, root, config.DBPath, registered.ID)
-	if err != nil {
-		return err
-	}
-	updated, updateErr := service.Update(ctx)
-	closeErr := service.Close()
-	if updateErr != nil {
-		return updateErr
-	}
-	if closeErr != nil {
-		return closeErr
-	}
-	if *jsonOutput {
-		return writeJSON(output, map[string]any{"project": registered, "update": updated}, nil)
-	}
-	_, err = fmt.Fprintf(output, "Purpory is ready.\nProject: %s (%s)\nIndexed: %d materials, %d knowledge items\nNext: run `purpory query \"<question>\"` to find project context.\n", registered.Name, registered.Root, updated.MaterialCount, updated.EntityCount)
-	return err
-}
-
 func runProjectCommand(ctx context.Context, config launch.Config, arguments []string, output io.Writer) error {
-	if len(arguments) == 1 && arguments[0] == "resolve" {
-		value, err := product.ResolveProject(ctx, config.Root, config.DBPath)
-		return writeJSON(output, value, err)
+	if len(arguments) == 0 {
+		return errors.New("project requires add <ID>, list, use <ID>, or remove <ID>")
 	}
-	if len(arguments) == 1 && arguments[0] == "list" {
-		database, err := store.Open(ctx, config.DBPath)
+	switch arguments[0] {
+	case "list":
+		if len(arguments) != 1 {
+			return errors.New("project list accepts no arguments")
+		}
+		values, defaultID, err := product.ListProjects(ctx, config.DBPath)
 		if err != nil {
 			return err
 		}
-		defer database.Close()
-		values, err := database.Projects(ctx)
-		return writeJSON(output, values, err)
-	}
-	if len(arguments) == 2 && arguments[0] == "remove" {
-		database, err := store.Open(ctx, config.DBPath)
-		if err != nil {
-			return err
+		return writeJSON(output, map[string]any{"default": defaultID, "projects": values}, nil)
+	case "use":
+		if len(arguments) != 2 {
+			return errors.New("project use requires one project ID")
 		}
-		defer database.Close()
-		removed, err := database.RemoveProject(ctx, arguments[1])
+		selected, err := product.UseProject(ctx, config.DBPath, arguments[1])
+		return writeJSON(output, selected, err)
+	case "remove":
+		if len(arguments) != 2 {
+			return errors.New("project remove requires one project ID")
+		}
+		removed, err := product.RemoveProject(ctx, config.DBPath, arguments[1])
 		return writeJSON(output, removed, err)
+	case "add":
+		flags := flag.NewFlagSet("project add", flag.ContinueOnError)
+		flags.SetOutput(output)
+		name := flags.String("name", "", "project display name")
+		description := flags.String("desc", "", "optional project description")
+		if err := parseFlags(flags, arguments[1:]); err != nil {
+			return err
+		}
+		if flags.NArg() != 1 {
+			return errors.New("project add requires one project ID")
+		}
+		value, err := product.AddProject(ctx, config.DBPath, flags.Arg(0), *name, *description)
+		return writeJSON(output, value, err)
+	default:
+		return errors.New("project requires add <ID>, list, use <ID>, or remove <ID>")
 	}
-	if len(arguments) == 0 || arguments[0] != "add" {
-		return errors.New("project requires add [PATH], list, resolve, or remove ID")
-	}
-	flags := flag.NewFlagSet("project add", flag.ContinueOnError)
-	flags.SetOutput(output)
-	id := flags.String("id", config.ProjectID, "project ID")
-	name := flags.String("name", "", "project name")
-	if err := flags.Parse(arguments[1:]); err != nil {
-		return err
-	}
-	if flags.NArg() > 1 {
-		return errors.New("project add accepts at most one path")
-	}
-	root := config.Root
-	if flags.NArg() == 1 {
-		root = flags.Arg(0)
-	}
-	value, err := product.RegisterProject(ctx, root, config.DBPath, *id, *name)
-	return writeJSON(output, value, err)
 }

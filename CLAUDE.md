@@ -1,7 +1,7 @@
 <!-- purpory:start -->
 ## Purpory
 
-- Before answering codebase questions, run `purpory query "<question>"`.
-- Use `purpory explain "<concept>"` or `purpory path "<A>" "<B>"` for focused relationships.
-- After modifying code, run `purpory update`.
+- Search stored project memories with `purpory query "<question>"`.
+- Inspect a specific memory and its links with `purpory get "<key>"`.
+- Record durable notes or decisions explicitly with `purpory remember`.
 <!-- purpory:end -->

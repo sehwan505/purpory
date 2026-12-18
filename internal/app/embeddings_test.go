@@ -13,7 +13,6 @@ import (
 
 	"github.com/sehwan505/purpory/internal/graph"
 	"github.com/sehwan505/purpory/internal/memory"
-	contextprepare "github.com/sehwan505/purpory/internal/prepare"
 )
 
 func useEmbeddingServer(t *testing.T) {
@@ -77,8 +76,7 @@ func useSelectiveEmbeddingServer(t *testing.T) <-chan []string {
 func TestEmbeddingBackfillAndSemanticRanking(t *testing.T) {
 	useEmbeddingServer(t)
 	ctx := context.Background()
-	root := t.TempDir()
-	service := openTestService(t, root, filepath.Join(t.TempDir(), "purpory.db"), "demo")
+	service := openTestService(t, filepath.Join(t.TempDir(), "purpory.db"), "demo")
 	value := "Signed cookies hold authenticated browser sessions."
 	if _, err := service.Remember(ctx, "decision.auth", memory.Decision, &value, nil); err != nil {
 		t.Fatal(err)
@@ -92,20 +90,12 @@ func TestEmbeddingBackfillAndSemanticRanking(t *testing.T) {
 	if status, err := service.EmbeddingStatus(ctx); err != nil || status.Current != 1 || status.Pending != 0 {
 		t.Fatalf("embedding status failed: %#v %v", status, err)
 	}
-	query := "completely unrelated wording"
-	found, err := service.Query(ctx, query, 10)
-	if err != nil || len(found.Matches) != 1 || found.Matches[0].Node.ID != "intent:decision.auth" {
-		t.Fatalf("semantic graph match missing: %#v %v", found, err)
+	found, err := service.Query(ctx, "completely unrelated wording", 10)
+	if err != nil || len(found.Matches) != 1 || found.Matches[0].Key != "decision.auth" || found.Matches[0].Value != value {
+		t.Fatalf("semantic match missing: %#v %v", found, err)
 	}
-	if len(found.Matches) != 1 || len(found.Matches[0].Signals) != 2 || found.Matches[0].Signals[0].Kind != "typed-ppr" || found.Matches[0].Signals[0].Score == 0 || found.Matches[0].Signals[1].Kind != "semantic-seed" {
-		t.Fatalf("semantic graph match was not explainable: %#v", found.Matches)
-	}
-	prepared, err := service.PrepareContext(ctx, contextprepare.Request{Message: query, SessionID: "semantic", WorkingDirectory: root, TokenBudget: 512})
-	if err != nil || prepared.Hints == nil || len(prepared.Hints.Nodes) != 1 || prepared.Hints.Nodes[0].Path != "decision.auth" {
-		t.Fatalf("semantic memory was not retrieved: %#v %v", prepared, err)
-	}
-	if _, err := service.Explain(ctx, "decision.auth"); err != nil {
-		t.Fatal(err)
+	if len(found.Matches[0].Signals) != 2 || found.Matches[0].Signals[0].Kind != "typed-ppr" || found.Matches[0].Signals[1].Kind != "semantic-seed" {
+		t.Fatalf("semantic match signals missing: %#v", found.Matches[0].Signals)
 	}
 }
 
@@ -119,7 +109,7 @@ func TestQueryFallsBackWhenSemanticSearchTimesOut(t *testing.T) {
 	t.Cleanup(server.Close)
 	t.Setenv("PURPORY_OLLAMA_URL", server.URL)
 	ctx := context.Background()
-	service := openTestService(t, t.TempDir(), filepath.Join(t.TempDir(), "purpory.db"), "demo")
+	service := openTestService(t, filepath.Join(t.TempDir(), "purpory.db"), "demo")
 	value := "Searchable fallback evidence."
 	if _, err := service.Remember(ctx, "knowledge.fallback", memory.Note, &value, nil); err != nil {
 		t.Fatal(err)
@@ -142,11 +132,10 @@ func TestQueryFallsBackWhenSemanticSearchTimesOut(t *testing.T) {
 	}
 }
 
-func TestPrepareCombinesSemanticAndExactSeeds(t *testing.T) {
+func TestQueryCombinesSemanticAndFTSSeeds(t *testing.T) {
 	requests := useSelectiveEmbeddingServer(t)
 	ctx := context.Background()
-	root := t.TempDir()
-	service := openTestService(t, root, filepath.Join(t.TempDir(), "purpory.db"), "demo")
+	service := openTestService(t, filepath.Join(t.TempDir(), "purpory.db"), "demo")
 	for key, value := range map[string]string{
 		"knowledge.dense": "Dense-only project context.",
 		"knowledge.exact": "fallback-marker is the exact operational keyword.",
@@ -168,27 +157,27 @@ func TestPrepareCombinesSemanticAndExactSeeds(t *testing.T) {
 		}
 	}
 	query := "fallback-marker"
-	result, err := service.PrepareContext(ctx, contextprepare.Request{Message: query, SessionID: "hybrid", WorkingDirectory: root, TokenBudget: 512})
-	if err != nil || result.Hints == nil || len(result.Hints.Nodes) != 2 || result.Hints.Nodes[0].ID != "knowledge:knowledge.exact" || result.Hints.Nodes[0].Match != "exact-seed" || result.Hints.Nodes[1].ID != "knowledge:knowledge.dense" || result.Hints.Nodes[1].Match != "semantic-seed" {
-		t.Fatalf("semantic and exact seeds were not combined: %#v %v", result, err)
+	result, err := service.Query(ctx, query, 5)
+	if err != nil || len(result.Matches) != 2 || result.Matches[0].Key != "knowledge.exact" || result.Matches[1].Key != "knowledge.dense" {
+		t.Fatalf("semantic and FTS seeds were not combined: %#v %v", result, err)
 	}
 	if input := <-requests; len(input) != 1 || input[0] != semanticQueryInstruction+query {
 		t.Fatalf("query embedding input = %#v", input)
 	}
 }
 
-func TestSemanticMapProgressesAcrossSessionCalls(t *testing.T) {
+func TestSemanticQueryIncludesIngestedKnowledge(t *testing.T) {
 	useEmbeddingServer(t)
 	ctx := context.Background()
 	root := t.TempDir()
 	if err := os.WriteFile(filepath.Join(root, "guide.md"), []byte("# Deployment\nShip signed artifacts from tags.\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	service := openTestService(t, root, filepath.Join(t.TempDir(), "purpory.db"), "demo")
-	if _, err := service.Update(ctx); err != nil {
+	service := openTestService(t, filepath.Join(t.TempDir(), "purpory.db"), "demo")
+	if _, err := service.Ingest(ctx, root); err != nil {
 		t.Fatal(err)
 	}
-	for index := 0; index < 10; index++ {
+	for index := 0; index < 3; index++ {
 		value := "Semantic project fact"
 		key := "knowledge.topic-" + string(rune('a'+index))
 		if _, err := service.Remember(ctx, key, memory.Note, &value, nil); err != nil {
@@ -199,16 +188,14 @@ func TestSemanticMapProgressesAcrossSessionCalls(t *testing.T) {
 		t.Fatal(err)
 	}
 	before, err := service.EmbeddingStatus(ctx)
-	if err != nil || before.Pending < 11 {
+	if err != nil || before.Pending < 4 {
 		t.Fatalf("graph embedding candidates missing: %#v %v", before, err)
 	}
 	synced, err := service.SyncEmbeddings(ctx, 0)
 	if err != nil || synced.Embedded != before.Pending {
 		t.Fatalf("full graph backfill failed: %#v %v", synced, err)
 	}
-
-	query := "unrelated request wording"
-	found, err := service.Query(ctx, query, 100)
+	found, err := service.Query(ctx, "unrelated request wording", 20)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -219,101 +206,6 @@ func TestSemanticMapProgressesAcrossSessionCalls(t *testing.T) {
 		}
 	}
 	if !observedSeed {
-		t.Fatalf("observed knowledge was not a semantic map seed: %#v", found.Matches)
-	}
-
-}
-
-func TestHintExplorationUsesPathsAndSkipsOnlyOpenedNodes(t *testing.T) {
-	useEmbeddingServer(t)
-	t.Setenv("PURPORY_SESSION", "codex:explore")
-	ctx := context.Background()
-	root := t.TempDir()
-	if err := os.WriteFile(filepath.Join(root, "guide.md"), []byte("# Rules\nDestroy the opposing nexus.\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	service := openTestService(t, root, filepath.Join(t.TempDir(), "purpory.db"), "demo")
-	if _, err := service.Update(ctx); err != nil {
-		t.Fatal(err)
-	}
-	value := "롤의 승리 조건과 기본 플레이 규칙"
-	entry, err := memory.New("demo", "game.lol.play-rule", memory.Decision, &value, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := service.store.SaveMemory(ctx, entry); err != nil {
-		t.Fatal(err)
-	}
-	if err := service.store.SaveLink(ctx, "demo", graph.Link{SourceKind: graph.KindIntent, SourceRef: entry.Key, Relation: graph.RelationRealizedBy, TargetKind: graph.KindMaterial, TargetRef: "file:guide.md"}); err != nil {
-		t.Fatal(err)
-	}
-	for key, value := range map[string]string{
-		"game.lol.items":    "Items available in League of Legends",
-		"product.discovery": "Explore a different product direction",
-	} {
-		value := value
-		if _, err := service.Remember(ctx, key, memory.Note, &value, nil); err != nil {
-			t.Fatal(err)
-		}
-	}
-	if _, err := service.SelectModel(ctx, "embedding", "tiny-embed"); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := service.SyncEmbeddings(ctx, 0); err != nil {
-		t.Fatal(err)
-	}
-	query := "롤 플레이 규칙"
-	request := contextprepare.Request{Message: query, SessionID: "codex:explore", WorkingDirectory: root, TokenBudget: 512}
-	first, err := service.PrepareContext(ctx, request)
-	if err != nil || first.Hints == nil || len(first.Hints.Nodes) == 0 || len(first.Hints.Nodes) > 3 {
-		t.Fatalf("first hint map failed: %#v %v", first, err)
-	}
-	rendered := contextprepare.RenderHintMap(first.Hints)
-	t.Logf("first hook hint map:\n%s", rendered)
-	if !strings.Contains(rendered, "game.") || strings.Contains(rendered, "승리 조건") {
-		t.Fatalf("hint map was not a content-free semantic signpost: %q", rendered)
-	}
-	opened := first.Hints.Nodes[0]
-	if _, err := service.Explain(ctx, opened.Path); err != nil {
-		t.Fatal(err)
-	}
-	second, err := service.PrepareContext(ctx, request)
-	if err != nil || second.Hints == nil {
-		t.Fatalf("second hint map failed: %#v %v", second, err)
-	}
-	for _, hint := range second.Hints.Nodes {
-		if hint.ID == opened.ID {
-			t.Fatalf("opened path was suggested again: %#v", second.Hints)
-		}
-	}
-	branch, err := service.Query(ctx, "game.lol", 10)
-	if err != nil || len(branch.Paths) != 2 {
-		t.Fatalf("topic branch was not browsable: %#v %v", branch.Paths, err)
-	}
-	path, err := service.Path(ctx, "game.lol.play-rule", "game.lol.items")
-	if err != nil || len(path.TopicPaths) == 0 {
-		t.Fatalf("topic leaves were not connectable: %#v %v", path, err)
-	}
-	crossEdge, err := service.Path(ctx, "game.lol.play-rule", "file:guide.md")
-	if err != nil || len(crossEdge.Edges) != 1 || crossEdge.Edges[0].Relation != graph.RelationRealizedBy {
-		t.Fatalf("physical cross-edge was not traversable: %#v %v", crossEdge, err)
-	}
-	t.Logf("topic path: %#v; physical edge: %#v", path.TopicPaths, crossEdge.Edges)
-	english, err := service.Query(ctx, "product", 10)
-	if err != nil || len(english.Paths) != 1 || english.Paths[0] != "product.discovery" {
-		t.Fatalf("English branch exploration failed: %#v %v", english.Paths, err)
-	}
-	trail, err := service.store.Navigation(ctx, "demo", "codex:explore", 20)
-	if err != nil {
-		t.Fatal(err)
-	}
-	actions := map[string]bool{}
-	for _, event := range trail {
-		actions[event.Action] = true
-	}
-	for _, action := range []string{"deliver", "explain", "query", "path"} {
-		if !actions[action] {
-			t.Fatalf("navigation did not record %q: %#v", action, trail)
-		}
+		t.Fatalf("observed knowledge was not a semantic seed: %#v", found.Matches)
 	}
 }

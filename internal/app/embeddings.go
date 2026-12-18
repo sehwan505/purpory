@@ -2,6 +2,8 @@ package app
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"math"
 	"sort"
@@ -10,7 +12,6 @@ import (
 
 	"github.com/sehwan505/purpory/internal/graph"
 	"github.com/sehwan505/purpory/internal/memory"
-	contextprepare "github.com/sehwan505/purpory/internal/prepare"
 	"github.com/sehwan505/purpory/internal/store"
 )
 
@@ -71,7 +72,7 @@ func (s *Service) EmbeddingStatus(ctx context.Context) (EmbeddingStatus, error) 
 	return result, nil
 }
 
-// SyncEmbeddings fills every missing or stale intent/knowledge embedding.
+// SyncEmbeddings fills every missing or stale memory/knowledge embedding.
 // A positive limit bounds one invocation; zero processes the whole project.
 func (s *Service) SyncEmbeddings(ctx context.Context, limit int) (EmbeddingSyncResult, error) {
 	selected, err := s.embeddingModel(ctx)
@@ -202,7 +203,7 @@ func (s *Service) semanticMatchesBatch(ctx context.Context, queries []string, no
 	}
 	vectors, err := provider.Embed(queryContext, selected.Model, instructed, selected.Dimensions)
 	if err != nil {
-		return make([][]semanticMatch, len(queries)), nil // ponytail: dense retrieval is optional; exact and graph retrieval remain available.
+		return make([][]semanticMatch, len(queries)), nil // ponytail: dense retrieval is optional; FTS and graph retrieval remain available.
 	}
 	if len(vectors) != len(queries) {
 		return nil, fmt.Errorf("semantic matches: provider returned %d vectors for %d queries", len(vectors), len(queries))
@@ -232,7 +233,7 @@ func embeddingIdentity(selected ModelSelection) string {
 	return fmt.Sprintf("%s/%s#%d", selected.Provider, selected.Model, selected.Dimensions)
 }
 
-func pprSeeds(semantic []semanticMatch, exact, opened []string) map[string]float64 {
+func pprSeeds(semantic []semanticMatch, exact []string) map[string]float64 {
 	result := map[string]float64{}
 	if len(semantic) > 0 {
 		maximum := semantic[0].score
@@ -252,29 +253,24 @@ func pprSeeds(semantic []semanticMatch, exact, opened []string) map[string]float
 	for _, id := range exact {
 		result[id] += 1 / float64(len(exact))
 	}
-	if len(opened) > 8 {
-		opened = opened[:8]
-	}
-	var recentTotal float64
-	for index := range opened {
-		recentTotal += 1 / float64(index+1)
-	}
-	for index, id := range opened {
-		result[id] += 0.5 / float64(index+1) / recentTotal
-	}
 	return result
 }
 
 func embeddingCandidates(nodes []graph.Node) []embeddingCandidate {
 	result := make([]embeddingCandidate, 0, len(nodes))
 	for _, node := range nodes {
-		if node.State != graph.StateActive || (node.Kind != graph.KindIntent && node.Kind != graph.KindKnowledge) {
+		if node.State != graph.StateActive || (node.Kind != graph.KindIntent && node.Kind != graph.KindKnowledge && node.Kind != graph.KindReference) {
 			continue
 		}
 		text := strings.Join([]string{node.Label, node.Kind, node.Subkind, node.MaterialURI, node.Locator, node.Content}, "\n")
-		result = append(result, embeddingCandidate{node: node, text: text, hash: contextprepare.Hash(text)})
+		result = append(result, embeddingCandidate{node: node, text: text, hash: sha256Hex(text)})
 	}
 	return result
+}
+
+func sha256Hex(value string) string {
+	sum := sha256.Sum256([]byte(value))
+	return hex.EncodeToString(sum[:])
 }
 
 func embeddingHashes(items []store.Embedding) map[string]string {

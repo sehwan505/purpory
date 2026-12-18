@@ -1,87 +1,49 @@
 package app
 
 import (
-	"context"
-	"path/filepath"
 	"testing"
 
 	"github.com/sehwan505/purpory/internal/graph"
 	"github.com/sehwan505/purpory/internal/memory"
 )
 
-func TestContextGraphKeepsAndReconnectsMissingEvidence(t *testing.T) {
-	value := "Keep a durable outcome link."
-	entry, err := memory.New("demo", "intent.outcome", memory.Decision, &value, nil)
+func TestContextGraphProjectsMemoryLinks(t *testing.T) {
+	firstVal := "Primary decision"
+	secondVal := "Supporting note"
+	first, err := memory.New("demo", "decision.one", memory.Decision, &firstVal, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	intentID := graph.ReferenceID(graph.KindIntent, entry.Key)
-	materialID := graph.ReferenceID(graph.KindMaterial, "file:outcome.md")
+	second, err := memory.New("demo", "note.two", memory.Note, &secondVal, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
 	nodes := []graph.Node{
-		{ID: intentID, Label: entry.Key, Kind: graph.KindIntent, Ref: entry.Key, Owner: graph.OwnerDurable, State: graph.StateActive},
-		{ID: materialID, Label: "file:outcome.md", Kind: graph.KindMaterial, Ref: "file:outcome.md", Owner: graph.OwnerDurable, State: graph.StateMissing},
+		{ID: memoryNodeID(first), Label: first.Key, Kind: graph.KindIntent, Ref: first.Key, Owner: graph.OwnerDurable, State: graph.StateActive, Content: firstVal},
+		{ID: memoryNodeID(second), Label: second.Key, Kind: graph.KindKnowledge, Ref: second.Key, Owner: graph.OwnerDurable, State: graph.StateActive, Content: secondVal},
 	}
-	edges := []graph.Edge{{SourceID: intentID, TargetID: materialID, Relation: graph.RelationRealizedBy, Owner: graph.OwnerDurable}}
-	missing := newContextGraph([]memory.Memory{entry}, nodes, edges)
-	if len(missing.nodes) != 2 || missing.nodes[1].State != graph.StateMissing || len(missing.edges) != 1 {
-		t.Fatalf("missing evidence was hidden: %#v", missing)
-	}
-	nodes[1].State = graph.StateActive
-	nodes[1].Owner = graph.OwnerObserved
-	resolved := newContextGraph([]memory.Memory{entry}, nodes, edges)
-	if len(resolved.nodes) != 2 || resolved.nodes[1].State != graph.StateActive || resolved.edges[0].TargetID != materialID {
-		t.Fatalf("returned evidence did not reconnect: %#v", resolved)
+	links := []memory.Link{{FromKey: first.Key, ToKey: second.Key, Relation: "supports"}}
+	current := newContextGraph([]memory.Memory{first, second}, links, nodes, nil)
+	if len(current.edges) != 1 || current.edges[0].SourceID != memoryNodeID(first) || current.edges[0].TargetID != memoryNodeID(second) || current.edges[0].Relation != "supports" {
+		t.Fatalf("memory link was not projected into graph: %#v", current.edges)
 	}
 }
 
-func TestContextGraphDoesNotProjectWorkspaceSessions(t *testing.T) {
-	root := t.TempDir()
-	service := openTestService(t, root, filepath.Join(t.TempDir(), "context.db"), "demo")
-	if err := service.SaveSession(context.Background(), "codex:workspace-only", "codex", "active"); err != nil {
-		t.Fatal(err)
-	}
-	result, err := service.contextGraph(context.Background())
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, node := range result.nodes {
-		if node.ID == "codex:workspace-only" || node.Kind == "session" {
-			t.Fatalf("workspace session leaked into canonical graph: %#v", node)
-		}
-	}
-}
-
-func TestPPRSeedsKeepSemanticPrimaryAndRecentContextActive(t *testing.T) {
+func TestPPRSeedsKeepSemanticAndExactActive(t *testing.T) {
 	semantic := []semanticMatch{{node: graph.Node{ID: "semantic"}, score: 0.8}}
-	seeds := pprSeeds(semantic, nil, []string{"recent", "older", "recent"})
-	if seeds["semantic"] != 1 || seeds["recent"] <= seeds["older"] {
+	seeds := pprSeeds(semantic, []string{"exact"})
+	if seeds["semantic"] != 1 || seeds["exact"] != 1 {
 		t.Fatalf("unexpected personalized seeds: %#v", seeds)
 	}
 }
 
-func TestExplanationLoadsOnlySelectedNodeContent(t *testing.T) {
-	nodes := []graph.Node{
-		{ID: "knowledge:selected", Label: "selected", Kind: graph.KindKnowledge, Content: "selected evidence"},
-		{ID: "knowledge:connected", Label: "connected", Kind: graph.KindKnowledge, Content: "connected evidence"},
-	}
-	current := newContextGraph(nil, nodes, []graph.Edge{{SourceID: nodes[0].ID, TargetID: nodes[1].ID, Relation: "related_to"}})
-	selected, found := current.find("knowledge:selected")
-	if !found {
-		t.Fatal("selected node missing")
-	}
-	explanation := current.explanation(selected)
-	if explanation.Node.Content != "selected evidence" || len(explanation.Connections) != 1 || explanation.Connections[0].Node.Content != "" {
-		t.Fatalf("explanation leaked connected content: %#v", explanation)
-	}
-}
-
-func TestTopicPathsExposeBranchesAndConnectRelatedLeaves(t *testing.T) {
+func TestTopicPathsExposeBranches(t *testing.T) {
 	nodes := []graph.Node{
 		{ID: "intent:rule", Label: "game.lol.play-rule", Kind: graph.KindIntent, Ref: "game.lol.play-rule", Owner: graph.OwnerDurable, State: graph.StateActive},
 		{ID: "knowledge:items", Label: "game.lol.items", Kind: graph.KindKnowledge, Ref: "game.lol.items", Owner: graph.OwnerDurable, State: graph.StateActive},
 		{ID: "knowledge:discovery", Label: "product.discovery", Kind: graph.KindKnowledge, Ref: "product.discovery", Owner: graph.OwnerDurable, State: graph.StateActive},
 	}
-	current := newContextGraph(nil, nodes, nil)
+	current := newContextGraph(nil, nil, nodes, nil)
 	branches := current.branches("game.lol", 10)
 	if len(branches) != 2 || branches[0] != "game.lol.items" || branches[1] != "game.lol.play-rule" {
 		t.Fatalf("unexpected topic branches: %#v", branches)
@@ -89,9 +51,5 @@ func TestTopicPathsExposeBranchesAndConnectRelatedLeaves(t *testing.T) {
 	found, ok := current.find("game.lol.play-rule")
 	if !ok || found.ID != "intent:rule" {
 		t.Fatalf("topic path did not resolve: %#v", found)
-	}
-	path, err := current.path("game.lol.play-rule", "game.lol.items")
-	if err != nil || len(path.Edges) != 0 || len(path.TopicPaths) != 3 || path.TopicPaths[1] != "game.lol" {
-		t.Fatalf("semantic hierarchy did not connect leaves: %#v %v", path, err)
 	}
 }

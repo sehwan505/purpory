@@ -69,8 +69,7 @@ func TestOpenAIProviderDrivesEmbedding(t *testing.T) {
 	}))
 	t.Cleanup(server.Close)
 	ctx := context.Background()
-	root := t.TempDir()
-	service := openTestService(t, root, filepath.Join(t.TempDir(), "purpory.db"), "demo")
+	service := openTestService(t, filepath.Join(t.TempDir(), "purpory.db"), "demo")
 	provider, err := service.ConfigureProvider(ctx, providerOpenAI, server.URL+"/v1", "test-key")
 	if err != nil || !provider.Configured || provider.EndpointSource != "setting" || provider.CredentialSource != "database" {
 		t.Fatalf("provider configuration = %#v, %v", provider, err)
@@ -109,7 +108,7 @@ func TestOpenAIProviderDrivesEmbedding(t *testing.T) {
 func TestProviderEnvironmentOverridesStoredConfiguration(t *testing.T) {
 	t.Setenv(openAIEndpointEnvironment, "https://environment.example/v1")
 	t.Setenv(openAICredentialEnvironment, "environment-secret")
-	service := openTestService(t, t.TempDir(), filepath.Join(t.TempDir(), "purpory.db"), "demo")
+	service := openTestService(t, filepath.Join(t.TempDir(), "purpory.db"), "demo")
 
 	state, err := service.ConfigureProvider(context.Background(), providerOpenAI, "", "")
 	if err != nil || state.EndpointSource != "environment" || state.CredentialSource != "environment" || !state.Configured {

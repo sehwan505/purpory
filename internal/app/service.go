@@ -1,4 +1,4 @@
-// Package app coordinates product capabilities independently of delivery interfaces.
+// Package app coordinates Purpory's memory, retrieval, linking, and optional ingestion services.
 package app
 
 import (
@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"path/filepath"
 	"sort"
 	"strings"
 	"sync"
@@ -19,7 +18,6 @@ import (
 	"github.com/sehwan505/purpory/internal/material"
 	"github.com/sehwan505/purpory/internal/memory"
 	"github.com/sehwan505/purpory/internal/ollama"
-	contextprepare "github.com/sehwan505/purpory/internal/prepare"
 	"github.com/sehwan505/purpory/internal/project"
 	"github.com/sehwan505/purpory/internal/resolve"
 	"github.com/sehwan505/purpory/internal/store"
@@ -28,19 +26,12 @@ import (
 const Version = "0.1.0"
 
 type Service struct {
-	project             project.Project
-	activeRoot          string
-	store               *store.Store
-	ollama              *ollama.Client
-	ollamaURL           string
-	credentials         credentialStore
-	workspace           WorkspaceObserver
-	preserveAssignments bool
-	update              sync.Mutex
-}
-
-type WorkspaceObserver interface {
-	Observe(context.Context, string) (project.Workspace, error)
+	project     project.Project
+	store       *store.Store
+	ollama      *ollama.Client
+	ollamaURL   string
+	credentials credentialStore
+	ingest      sync.Mutex
 }
 
 type Status struct {
@@ -50,12 +41,15 @@ type Status struct {
 
 type QueryResult struct {
 	Matches []QueryMatch `json:"matches"`
-	Nodes   []graph.Node `json:"nodes"`
-	Edges   []graph.Edge `json:"edges"`
 	Paths   []string     `json:"paths,omitempty"`
 }
 
 type QueryMatch struct {
+	Key     string        `json:"key,omitempty"`
+	Kind    string        `json:"kind"`
+	Label   string        `json:"label"`
+	Value   string        `json:"value,omitempty"`
+	Source  string        `json:"source,omitempty"`
 	Node    graph.Node    `json:"node"`
 	Signals []QuerySignal `json:"signals"`
 }
@@ -65,14 +59,14 @@ type QuerySignal struct {
 	Score float64 `json:"score,omitempty"`
 }
 
-type PrepareResult = contextprepare.Result
-
-type ExplainResult struct {
-	Memory *memory.Memory     `json:"memory,omitempty"`
-	Graph  *graph.Explanation `json:"graph,omitempty"`
+type GetResult struct {
+	Memory *memory.Memory `json:"memory,omitempty"`
+	Links  []memory.Link  `json:"links,omitempty"`
+	Node   *graph.Node    `json:"node,omitempty"`
 }
 
-type UpdateResult struct {
+type IngestResult struct {
+	Path          string           `json:"path"`
 	MaterialCount int              `json:"materialCount"`
 	Processed     int              `json:"extracted"`
 	EntityCount   int              `json:"entityCount"`
@@ -81,97 +75,79 @@ type UpdateResult struct {
 	Warnings      []string         `json:"warnings,omitempty"`
 }
 
-func Open(ctx context.Context, root, databasePath, projectID string) (*Service, error) {
-	return OpenWithObserver(ctx, root, databasePath, projectID, project.Local{})
-}
-
-func ResolveProject(ctx context.Context, root, databasePath string) (project.Project, error) {
-	workspace, err := (project.Local{}).Observe(ctx, root)
+func AddProject(ctx context.Context, databasePath, id, name, description string) (project.Project, error) {
+	validated, err := project.ValidateID(id)
 	if err != nil {
 		return project.Project{}, err
 	}
-	database, err := store.OpenReadOnly(ctx, databasePath)
-	if err != nil {
-		return project.Project{}, err
-	}
-	defer database.Close()
-	return database.ProjectForWorkspace(ctx, workspace, "")
-}
-
-func OpenExpectedProject(ctx context.Context, root, databasePath, expectedID string) (*Service, error) {
-	expectedID = strings.TrimSpace(expectedID)
-	if expectedID == "" {
-		return nil, errors.New("open expected project: expected ID is required")
-	}
-	return openWithObserver(ctx, root, databasePath, "", expectedID, project.Local{})
-}
-
-func RegisterProject(ctx context.Context, root, databasePath, projectID, name string) (project.Project, error) {
-	return registerProject(ctx, root, databasePath, projectID, name, project.Local{})
-}
-
-func registerProject(ctx context.Context, root, databasePath, projectID, name string, observer WorkspaceObserver) (project.Project, error) {
-	workspace, err := observer.Observe(ctx, root)
-	if err != nil {
-		return project.Project{}, err
-	}
-	current := project.Identify(workspace.Project, projectID)
-	if value := strings.TrimSpace(name); value != "" {
-		current.Name = value
+	name = strings.TrimSpace(name)
+	if name == "" {
+		name = validated
 	}
 	database, err := store.Open(ctx, databasePath)
 	if err != nil {
 		return project.Project{}, err
 	}
 	defer database.Close()
+	current := project.Project{ID: validated, Name: name, Description: strings.TrimSpace(description)}
 	if err := database.SaveProject(ctx, current); err != nil {
-		return project.Project{}, err
-	}
-	if err := database.SaveWorkspace(ctx, current.ID, workspace.Resources); err != nil {
 		return project.Project{}, err
 	}
 	return current, nil
 }
 
-func OpenWithObserver(ctx context.Context, root, databasePath, projectID string, observer WorkspaceObserver) (*Service, error) {
-	return openWithObserver(ctx, root, databasePath, project.RequestedID(projectID), "", observer)
+func ListProjects(ctx context.Context, databasePath string) ([]project.Project, string, error) {
+	database, err := store.Open(ctx, databasePath)
+	if err != nil {
+		return nil, "", err
+	}
+	defer database.Close()
+	values, err := database.Projects(ctx)
+	if err != nil {
+		return nil, "", err
+	}
+	defaultID, err := database.DefaultProject(ctx)
+	if err != nil {
+		return nil, "", err
+	}
+	return values, defaultID, nil
 }
 
-func openWithObserver(ctx context.Context, root, databasePath, projectID, expectedID string, observer WorkspaceObserver) (*Service, error) {
-	if observer == nil {
-		return nil, errors.New("open service: workspace observer is required")
-	}
-	workspace, err := observer.Observe(ctx, root)
+func UseProject(ctx context.Context, databasePath, id string) (project.Project, error) {
+	database, err := store.Open(ctx, databasePath)
 	if err != nil {
-		return nil, err
+		return project.Project{}, err
 	}
+	defer database.Close()
+	return database.SetDefaultProject(ctx, id)
+}
+
+func RemoveProject(ctx context.Context, databasePath, id string) (bool, error) {
+	database, err := store.Open(ctx, databasePath)
+	if err != nil {
+		return false, err
+	}
+	defer database.Close()
+	return database.RemoveProject(ctx, id)
+}
+
+// Open opens the resolved Project without requiring any local directory or Git repository.
+func Open(ctx context.Context, databasePath, projectID string) (*Service, error) {
 	database, err := store.Open(ctx, databasePath)
 	if err != nil {
 		return nil, err
 	}
-	registered, err := database.ProjectForWorkspace(ctx, workspace, projectID)
+	registered, err := database.ResolveProject(ctx, project.RequestedID(projectID))
 	if err != nil {
 		database.Close()
 		return nil, err
 	}
-	if expectedID != "" && registered.ID != expectedID {
-		database.Close()
-		return nil, fmt.Errorf("open expected project: resolved %q, expected %q", registered.ID, expectedID)
-	}
-	if expectedID == "" {
-		if err := database.SaveWorkspace(ctx, registered.ID, workspace.Resources); err != nil {
-			database.Close()
-			return nil, err
-		}
-	}
-	service, err := newService(ctx, databasePath, database, observer)
+	service, err := newService(ctx, databasePath, database)
 	if err != nil {
 		database.Close()
 		return nil, err
 	}
 	service.project = registered
-	service.activeRoot = workspace.Project.Root
-	service.preserveAssignments = expectedID != ""
 	return service, nil
 }
 
@@ -181,7 +157,7 @@ func OpenGlobal(ctx context.Context, databasePath string) (*Service, error) {
 	if err != nil {
 		return nil, err
 	}
-	service, err := newService(ctx, databasePath, database, project.Local{})
+	service, err := newService(ctx, databasePath, database)
 	if err != nil {
 		database.Close()
 		return nil, err
@@ -189,7 +165,7 @@ func OpenGlobal(ctx context.Context, databasePath string) (*Service, error) {
 	return service, nil
 }
 
-func newService(ctx context.Context, databasePath string, database *store.Store, observer WorkspaceObserver) (*Service, error) {
+func newService(_ context.Context, databasePath string, database *store.Store) (*Service, error) {
 	ollamaURL := strings.TrimSpace(os.Getenv("PURPORY_OLLAMA_URL"))
 	if ollamaURL == "" {
 		ollamaURL = "http://127.0.0.1:11434"
@@ -203,11 +179,9 @@ func newService(ctx context.Context, databasePath string, database *store.Store,
 	if err != nil {
 		return nil, err
 	}
-	service := &Service{
-		store: database, workspace: observer,
-		ollama: client, ollamaURL: ollamaURL, credentials: credentials,
-	}
-	return service, nil
+	return &Service{
+		store: database, ollama: client, ollamaURL: ollamaURL, credentials: credentials,
+	}, nil
 }
 
 func (s *Service) Close() error {
@@ -272,16 +246,44 @@ func (s *Service) MemoryBatch(ctx context.Context, changes []memory.BatchChange,
 	return result, nil
 }
 
-func (s *Service) CreateNeedsReview(ctx context.Context, key, sourceType, sourceID, contentHash, reason string) (memory.Review, error) {
-	return s.store.CreateNeedsReview(ctx, s.project.ID, key, sourceType, sourceID, contentHash, reason)
+func (s *Service) Link(ctx context.Context, fromKey, toKey, relation string) (memory.Link, error) {
+	return s.store.SaveLink(ctx, s.project.ID, fromKey, toKey, relation)
 }
 
-func (s *Service) NeedsReviews(ctx context.Context, status string) ([]memory.Review, error) {
-	return s.store.NeedsReviews(ctx, s.project.ID, status)
+func (s *Service) Unlink(ctx context.Context, fromKey, toKey, relation string) (bool, error) {
+	return s.store.DeleteLink(ctx, s.project.ID, fromKey, toKey, relation)
 }
 
-func (s *Service) ResolveNeedsReview(ctx context.Context, reviewID int64, outcome string, resultVersionID *int64) (*memory.Review, error) {
-	return s.store.ResolveNeedsReview(ctx, s.project.ID, reviewID, outcome, resultVersionID)
+func (s *Service) Links(ctx context.Context, key string) ([]memory.Link, error) {
+	return s.store.Links(ctx, s.project.ID, key)
+}
+
+func (s *Service) Get(ctx context.Context, key string) (GetResult, error) {
+	key = strings.TrimSpace(key)
+	if key == "" {
+		return GetResult{}, errors.New("get memory: key is required")
+	}
+	entry, err := s.store.Memory(ctx, s.project.ID, key)
+	if err == nil {
+		links, linkErr := s.store.Links(ctx, s.project.ID, entry.Key)
+		if linkErr != nil {
+			return GetResult{}, linkErr
+		}
+		return GetResult{Memory: &entry, Links: links}, nil
+	}
+	if !errors.Is(err, sql.ErrNoRows) {
+		return GetResult{}, err
+	}
+	// Fallback to ingested node lookup by ID or URI/label.
+	contextGraph, graphErr := s.contextGraph(ctx)
+	if graphErr != nil {
+		return GetResult{}, graphErr
+	}
+	node, found := contextGraph.find(key)
+	if !found {
+		return GetResult{}, fmt.Errorf("get %q: %w", key, sql.ErrNoRows)
+	}
+	return GetResult{Node: &node}, nil
 }
 
 func (s *Service) Query(ctx context.Context, query string, limit int) (QueryResult, error) {
@@ -296,17 +298,16 @@ func (s *Service) Query(ctx context.Context, query string, limit int) (QueryResu
 	if err != nil {
 		return QueryResult{}, err
 	}
+	ftsIDs, err := s.store.SearchFTS(ctx, s.project.ID, query, max(limit*4, 16))
+	if err != nil {
+		return QueryResult{}, err
+	}
 	semantic, err := s.semanticMatches(ctx, query, contextGraph.nodes, min(limit, 8))
 	if err != nil {
 		return QueryResult{}, err
 	}
-	exact := contextGraph.seeds(query)
-	sessionID := currentSessionID("")
-	history, err := s.navigationNodeIDs(ctx, sessionID)
-	if err != nil {
-		return QueryResult{}, err
-	}
-	ranked := graph.TypedPPR(contextGraph.nodes, contextGraph.edges, pprSeeds(semantic, exact, history))
+	exact := mergeUniqueIDs(ftsIDs, contextGraph.seeds(query))
+	ranked := graph.TypedPPR(contextGraph.nodes, contextGraph.edges, pprSeeds(semantic, exact))
 	byID := make(map[string]graph.Node, len(contextGraph.nodes))
 	for _, node := range contextGraph.nodes {
 		byID[node.ID] = node
@@ -315,216 +316,83 @@ func (s *Service) Query(ctx context.Context, query string, limit int) (QueryResu
 	for _, match := range semantic {
 		semanticScores[match.node.ID] = match.score
 	}
+	ftsSet := map[string]bool{}
+	for _, id := range ftsIDs {
+		ftsSet[id] = true
+	}
 	exactSet := map[string]bool{}
 	for _, id := range exact {
 		exactSet[id] = true
 	}
-	nodeLimit := min(len(ranked), limit*4)
-	selected := make(map[string]bool, nodeLimit)
-	nodes := make([]graph.Node, 0, nodeLimit)
-	for _, rank := range ranked[:nodeLimit] {
-		if node, found := byID[rank.NodeID]; found {
-			selected[node.ID] = true
-			nodes = append(nodes, node)
-		}
-	}
-	var edges []graph.Edge
-	for _, edge := range contextGraph.edges {
-		if selected[edge.SourceID] && selected[edge.TargetID] {
-			edges = append(edges, edge)
-		}
-	}
 	matches := make([]QueryMatch, 0, limit)
 	for _, rank := range ranked {
 		node, found := byID[rank.NodeID]
-		if !found || !selected[node.ID] || strings.TrimSpace(node.Content) == "" && !exactSet[node.ID] {
+		if !found || strings.TrimSpace(node.Content) == "" && strings.TrimSpace(node.MaterialURI) == "" && !exactSet[node.ID] {
 			continue
 		}
 		signals := []QuerySignal{{Kind: "typed-ppr", Score: rank.Score}}
 		if score, found := semanticScores[node.ID]; found {
 			signals = append(signals, QuerySignal{Kind: "semantic-seed", Score: score})
 		}
-		if exactSet[node.ID] {
-			signals = append(signals, QuerySignal{Kind: "exact-seed"})
+		if ftsSet[node.ID] {
+			signals = append(signals, QuerySignal{Kind: "fts"})
+		} else if exactSet[node.ID] {
+			signals = append(signals, QuerySignal{Kind: "exact"})
 		}
-		matches = append(matches, QueryMatch{Node: nodeReference(node), Signals: signals})
+		match := QueryMatch{
+			Kind:    node.Kind,
+			Label:   node.Label,
+			Value:   node.Content,
+			Source:  nodeLocation(node),
+			Node:    node,
+			Signals: signals,
+		}
+		if entry, ok := contextGraph.memoryByNode[node.ID]; ok {
+			match.Key = entry.Key
+			match.Kind = string(entry.Kind)
+			if entry.Value != nil {
+				match.Value = *entry.Value
+			} else {
+				match.Value = ""
+			}
+			if entry.Source != nil {
+				match.Source = *entry.Source
+			} else {
+				match.Source = ""
+			}
+		}
+		matches = append(matches, match)
 		if len(matches) == limit {
 			break
 		}
 	}
-	result := QueryResult{Matches: matches, Nodes: nodeReferences(nodes), Edges: edges, Paths: contextGraph.branches(query, limit)}
-	if sessionID != "anon" && len(matches) > 0 {
-		if err := s.recordNavigation(ctx, sessionID, "query", matches[0].Node.ID, ""); err != nil {
-			return QueryResult{}, err
-		}
-	}
-	return result, nil
+	return QueryResult{Matches: matches, Paths: contextGraph.branches(query, limit)}, nil
 }
 
-func (s *Service) Explain(ctx context.Context, query string) (ExplainResult, error) {
-	results, err := s.ExplainMany(ctx, []string{query})
-	if err != nil {
-		return ExplainResult{}, err
-	}
-	return results[0], nil
-}
-
-func (s *Service) ExplainMany(ctx context.Context, queries []string) ([]ExplainResult, error) {
-	if len(queries) == 0 {
-		return nil, errors.New("explain context: query is required")
-	}
-	contextGraph, err := s.contextGraph(ctx)
-	if err != nil {
-		return nil, err
-	}
-	nodes := make([]graph.Node, len(queries))
-	for index, query := range queries {
-		node, found := contextGraph.find(query)
-		if !found {
-			return nil, fmt.Errorf("explain context %q: %w", query, sql.ErrNoRows)
-		}
-		nodes[index] = node
-	}
-	results := make([]ExplainResult, 0, len(nodes))
-	opened := make([]project.Delivery, 0, len(nodes))
-	for _, node := range nodes {
-		explanation := contextGraph.explanation(node)
-		result := ExplainResult{Graph: &explanation}
-		if entry, found := contextGraph.memoryByNode[node.ID]; found {
-			result.Memory = &entry
-		}
-		opened = append(opened, project.Delivery{Key: node.ID, Kind: node.Kind, Label: node.Label, Source: node.Path, Preview: previewText(node.Content), Hash: contextprepare.Hash(node.ID + "\x00" + node.Content)})
-		results = append(results, result)
-	}
-	sessionID := currentSessionID("")
-	if err := s.SaveSessionAt(ctx, s.currentRoot(ctx), sessionID, sessionAgent(sessionID), "active"); err != nil {
-		return nil, err
-	}
-	if err := s.store.SaveDeliveries(ctx, s.project.ID, sessionID, opened); err != nil {
-		return nil, err
-	}
-	if sessionID != "anon" {
-		events := make([]contextprepare.NavigationEvent, 0, len(nodes))
-		for _, node := range nodes {
-			events = append(events, contextprepare.NavigationEvent{Action: "explain", TargetNodeID: node.ID})
-		}
-		if err := s.store.AppendNavigation(ctx, s.project.ID, sessionID, events); err != nil {
-			return nil, err
-		}
-	}
-	return results, nil
-}
-
-func (s *Service) Path(ctx context.Context, source, target string) (graph.Path, error) {
-	contextGraph, err := s.contextGraph(ctx)
-	if err != nil {
-		return graph.Path{}, err
-	}
-	result, err := contextGraph.path(source, target)
-	result.Nodes = nodeReferences(result.Nodes)
-	if err != nil {
-		return result, err
-	}
-	if sessionID := currentSessionID(""); sessionID != "anon" && len(result.Nodes) > 0 {
-		if err := s.recordNavigation(ctx, sessionID, "path", result.Nodes[0].ID, result.Nodes[len(result.Nodes)-1].ID); err != nil {
-			return graph.Path{}, err
-		}
-	}
-	return result, nil
-}
-
-func (s *Service) navigationNodeIDs(ctx context.Context, sessionID string) ([]string, error) {
-	if sessionID == "anon" {
-		return nil, nil
-	}
-	events, err := s.store.Navigation(ctx, s.project.ID, sessionID, 8)
-	if err != nil {
-		return nil, err
-	}
-	result := make([]string, 0, 8)
-	for _, event := range events {
-		for _, id := range []string{event.TargetNodeID, event.SourceNodeID} {
-			if id != "" {
-				result = append(result, id)
-				if len(result) == 8 {
-					return result, nil
-				}
-			}
-		}
-	}
-	return result, nil
-}
-
-func (s *Service) recordNavigation(ctx context.Context, sessionID, action, sourceID, targetID string) error {
-	if err := s.SaveSessionAt(ctx, s.currentRoot(ctx), sessionID, sessionAgent(sessionID), "active"); err != nil {
-		return err
-	}
-	return s.store.AppendNavigation(ctx, s.project.ID, sessionID, []contextprepare.NavigationEvent{{Action: action, SourceNodeID: sourceID, TargetNodeID: targetID}})
-}
-
-func (s *Service) Update(ctx context.Context) (UpdateResult, error) {
-	// ponytail: serialize whole-project snapshots; add parallel extraction only after profiling real projects.
-	s.update.Lock()
-	defer s.update.Unlock()
+// Ingest optionally scans a local directory or file into the project's observed search index.
+func (s *Service) Ingest(ctx context.Context, targetPath string) (IngestResult, error) {
+	s.ingest.Lock()
+	defer s.ingest.Unlock()
 	revision, err := s.store.KnowledgeRevision(ctx, s.project.ID)
 	if err != nil {
-		return UpdateResult{}, err
+		return IngestResult{}, err
 	}
-	workspace, err := s.store.Workspace(ctx, s.project)
+	root, materials, err := material.DiscoverPath(ctx, targetPath)
 	if err != nil {
-		return UpdateResult{}, err
+		return IngestResult{}, err
 	}
-	if len(workspace.Resources) == 0 {
-		return UpdateResult{}, errors.New("update project: add a resource first")
-	}
-	primaryResourceID := ""
-	for _, resource := range workspace.Resources {
-		for _, view := range resource.Views {
-			if s.project.Root != "" && sameRoot(view.Root, s.project.Root) {
-				primaryResourceID = resource.ID
-			}
-		}
-	}
-	var materials []material.Material
-	materialRoots := map[string]string{}
-	observed := make([]project.Resource, 0, len(workspace.Resources))
-	for _, resource := range workspace.Resources {
-		root := resourceRoot(resource, s.activeRoot)
-		if root == "" {
-			return UpdateResult{}, fmt.Errorf("update project: resource %q has no available view", resource.Label)
-		}
-		currentWorkspace, err := s.workspace.Observe(ctx, root)
-		if err != nil {
-			return UpdateResult{}, fmt.Errorf("update project: observe %q: %w", resource.Label, err)
-		}
-		observed = append(observed, currentWorkspace.Resources...)
-		var discovered []material.Material
-		if resource.Provider == "git" {
-			discovered, err = material.DiscoverGit(ctx, root)
-		} else {
-			discovered, err = material.Discover(ctx, root)
-		}
-		if err != nil {
-			return UpdateResult{}, err
-		}
-		if resource.ID != primaryResourceID {
-			material.Scope(resource.ID, discovered)
-		}
-		for index := range discovered {
-			discovered[index].Processor = extract.Processor(discovered[index])
-			materialRoots[discovered[index].ID] = root
-		}
-		materials = append(materials, discovered...)
+	for index := range materials {
+		materials[index].Processor = extract.Processor(materials[index])
 	}
 	sort.Slice(materials, func(i, j int) bool { return materials[i].URI < materials[j].URI })
 	stored, err := s.store.Materials(ctx, s.project.ID)
 	if err != nil {
-		return UpdateResult{}, err
+		return IngestResult{}, err
 	}
 	changes, changed := material.Diff(stored, materials)
 	oldNodes, oldClaims, err := s.store.Knowledge(ctx, s.project.ID)
 	if err != nil {
-		return UpdateResult{}, err
+		return IngestResult{}, err
 	}
 	currentIDs := make(map[string]bool, len(materials))
 	changedIDs := make(map[string]bool, len(changed))
@@ -546,11 +414,11 @@ func (s *Service) Update(ctx context.Context) (UpdateResult, error) {
 			claims = append(claims, claim)
 		}
 	}
-	result := UpdateResult{MaterialCount: len(materials), Processed: len(changed), Changes: changes}
+	result := IngestResult{Path: root, MaterialCount: len(materials), Processed: len(changed), Changes: changes}
 	for _, value := range changed {
-		facts, extractErr := extract.Material(ctx, materialRoots[value.ID], value)
+		facts, extractErr := extract.Material(ctx, root, value)
 		if errors.Is(extractErr, extract.ErrMaterialChanged) {
-			return UpdateResult{}, extractErr
+			return IngestResult{}, extractErr
 		}
 		nodes = append(nodes, facts.Nodes...)
 		claims = append(claims, facts.Claims...)
@@ -565,91 +433,11 @@ func (s *Service) Update(ctx context.Context) (UpdateResult, error) {
 	})
 	edges := resolve.Claims(nodes, claims)
 	if err := s.store.ReplaceKnowledge(ctx, s.project.ID, materials, nodes, claims, edges, revision); err != nil {
-		return UpdateResult{}, err
-	}
-	if err := s.store.SaveWorkspace(ctx, s.project.ID, observed); err != nil {
-		return UpdateResult{}, err
+		return IngestResult{}, err
 	}
 	result.EntityCount = len(nodes)
 	result.RelationCount = len(edges)
 	return result, nil
-}
-
-func resourceRoot(resource project.Resource, activeRoot string) string {
-	available := func(view project.View) bool {
-		info, err := os.Stat(view.Root)
-		return view.Available && err == nil && info.IsDir()
-	}
-	for _, view := range resource.Views {
-		if available(view) && activeRoot != "" && sameRoot(view.Root, activeRoot) {
-			return view.Root
-		}
-	}
-	for _, view := range resource.Views {
-		if available(view) {
-			return view.Root
-		}
-	}
-	return ""
-}
-
-func sameRoot(left, right string) bool {
-	return filepath.Clean(left) == filepath.Clean(right)
-}
-
-func (s *Service) SaveSession(ctx context.Context, sessionID, agent, status string) error {
-	return s.SaveSessionAt(ctx, s.currentRoot(ctx), sessionID, agent, status)
-}
-
-func (s *Service) SaveSessionAt(ctx context.Context, cwd, sessionID, agent, status string) error {
-	if strings.TrimSpace(cwd) == "" {
-		return errors.New("save session: project has no assigned resource")
-	}
-	stored, err := s.store.Workspace(ctx, s.project)
-	if err != nil {
-		return err
-	}
-	if s.preserveAssignments {
-		for _, resource := range stored.Resources {
-			for _, view := range resource.Views {
-				if sameRoot(view.Root, cwd) {
-					return s.store.SaveSession(ctx, s.project.ID, view.ID, sessionID, agent, status)
-				}
-			}
-		}
-		return s.store.SaveSession(ctx, s.project.ID, "", sessionID, agent, status)
-	}
-	workspace, err := s.workspace.Observe(ctx, cwd)
-	if err != nil {
-		return err
-	}
-	assigned := false
-	for _, observed := range workspace.Resources {
-		for _, resource := range stored.Resources {
-			assigned = assigned || observed.ID == resource.ID
-		}
-	}
-	if !assigned {
-		return errors.New("save session: working directory belongs to another project")
-	}
-	if err := s.store.SaveWorkspace(ctx, s.project.ID, workspace.Resources); err != nil {
-		return err
-	}
-	for _, resource := range workspace.Resources {
-		for _, view := range resource.Views {
-			if view.Root == workspace.Project.Root {
-				return s.store.SaveSession(ctx, s.project.ID, view.ID, sessionID, agent, status)
-			}
-		}
-	}
-	return s.store.SaveSession(ctx, s.project.ID, "", sessionID, agent, status)
-}
-
-func (s *Service) currentRoot(ctx context.Context) string {
-	if s.activeRoot != "" {
-		return s.activeRoot
-	}
-	return s.project.Root
 }
 
 func (s *Service) ModelStatus(ctx context.Context) ollama.Status {
@@ -658,4 +446,28 @@ func (s *Service) ModelStatus(ctx context.Context) ollama.Status {
 
 func (s *Service) Models(ctx context.Context) ([]ollama.Model, error) {
 	return s.ollama.Models(ctx)
+}
+
+func mergeUniqueIDs(first, second []string) []string {
+	seen := make(map[string]bool, len(first)+len(second))
+	result := make([]string, 0, len(first)+len(second))
+	for _, list := range [][]string{first, second} {
+		for _, id := range list {
+			if !seen[id] {
+				seen[id] = true
+				result = append(result, id)
+			}
+		}
+	}
+	return result
+}
+
+func nodeLocation(node graph.Node) string {
+	if node.MaterialURI == "" {
+		return ""
+	}
+	if node.Locator == "" {
+		return node.MaterialURI
+	}
+	return node.MaterialURI + "#" + node.Locator
 }

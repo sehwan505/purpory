@@ -4,38 +4,21 @@ Reference implementation: `../purpory-python` at upstream `main`.
 
 ## Keep
 
-- standalone CLI workflows: `remember`, memory review and atomic batch edits, `prepare`, `query`, `embed`, `explain`, `path`,
-  `update`, and model lifecycle management
-- working-directory project selection and the Project → Resource → View → Session
-  model, with Projects created only through explicit registration
-- SQLite persistence, audit history, domain-neutral Material ingestion,
-  structural knowledge extraction, and optional Ollama and OpenAI-compatible embeddings
+- standalone Go CLI workflows centered on durable memory storage and recall:
+  `project`, `remember` (including version history and atomic batch edits),
+  `get`, `link`, `query`, `embed`, `model`, `maintenance`, and `version`
+- optional explicit local ingestion (`ingest <path>`) for both documents
+  (Markdown, text, YAML, JSON) and source code without requiring Git or a
+  project directory
+- SQLite persistence with FTS5 indexing, forward-only migrations, and optional
+  Ollama and OpenAI-compatible embeddings
 
 ## Deliberately removed
 
+- Wails desktop application, React frontend, and desktop-only observation/graph APIs
+- Codex/Claude hooks (`preflight`, `session-end`), `integration` installers, and Hermes Python adapter
+- automatic Git/worktree project discovery (`Project → Resource → View → Session`), `setup`, `update`
+- `prepare`, `session`, `path`, `review`, `explore` (undo/checkpoint engine), `explain`
 - automatic transcript inference, background workers, generated clarification,
   model-decision audit/feedback, and generation-only providers
-
-- legacy MCP graph server and graph-database exporters
-- `affected`, benchmark, PR, clustering-only, label-only, report, wiki, and HTML
-  analysis commands
-- provider plugin registries and speculative adapters beyond the implemented
-  Ollama and OpenAI-compatible HTTP boundaries
-- video/transcription, broad office/database/config ingestion, long-tail language
-  parsers, advanced NetworkX analytics, and duplicate watcher/hook paths
-- compatibility for generated `graph.json`, legacy code-node IDs, and old caches
-
-## Completed migration order
-
-1. Establish conventions, module, Wails shell, CI, and packaging.
-2. Implement project identity and SQLite migrations.
-3. Port `remember`, `query`, `explain`, and `path` as a vertical slice.
-4. Make `update` discover Materials, incrementally extract facts, resolve
-   relationships, and atomically publish project knowledge.
-5. Add optional Ollama features and model management.
-6. Add memory review, embedding/Typed PPR HintMaps, and fail-closed submit hooks.
-7. Complete the separate dashboard and CLI, hooks, installers, and cross-OS
-   release checks.
-
-The retained workflows have runnable Go tests and a cross-platform build matrix.
-Features outside the keep list require a concrete user need before porting.
+- legacy MCP graph server, graph-database exporters, and analysis-only commands

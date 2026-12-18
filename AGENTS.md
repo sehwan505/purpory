@@ -2,35 +2,22 @@
 
 Read `docs/CONVENTIONS.md` and `docs/ARCHITECTURE.md` before changing code.
 
-For codebase questions, start with `purpory query "<question>"`; use
-`purpory path` for relationships and `purpory explain` for focused concepts.
-
-Purpory is a project-context engine, not a programming-only tool. A project is
-made of Materials; source code is only one Material alongside documents, notes,
-decisions, conversations, media, external references, and future inputs.
+Purpory is a domain-neutral project-memory CLI for both knowledge/research
+workflows and software development. Durable memory storage and recall (`project`,
+`remember`, `get`, `link`, `query`) are the core; local file/code ingestion
+(`ingest <path>`) and embeddings (`embed`, `model`) are optional capabilities.
 
 - Preserve simplicity, consistency, and extensibility, in that order.
-- Keep the core Material, knowledge, relationship, retrieval, and context models
-  domain-neutral. Code-specific concepts belong only in source-code adapters.
-- Never make source code, a programming language, Git, or a code graph a required
-  assumption for storing, relating, querying, or preparing project context.
+- Keep the core Project, memory, link, and retrieval models domain-neutral and
+  independent of local directories, Git, or programming languages.
 - Shared product behavior belongs in `internal/app`, not the CLI entry point.
-- `update` owns observed Material knowledge only. It must never delete or rewrite
-  durable Intent ↔ Material/Knowledge links; missing targets remain reconnectable.
-- Never infer durable memory from transcripts; durable memory and graph changes
+- `ingest` owns observed file knowledge only. It must never delete or rewrite
+  durable memories or memory links.
+- Never infer durable memory from transcripts; durable memory and link changes
   require explicit writes.
 - Search for an existing implementation before adding one.
-- Prefer the Go standard library and native browser features.
+- Prefer the Go standard library.
 - Do not add `common`, `utils`, `types`, or `interfaces` packages.
 - Declare small interfaces in the package that consumes them, only when a real
   second implementation or test seam exists.
 - Run `go fmt ./...`, `go vet ./...`, and `go test ./...` after Go changes.
-- Run `purpory update` from the project directory after code changes.
-
-<!-- purpory:start -->
-## Purpory
-
-- Before answering codebase questions, run `purpory query "<question>"`.
-- Use `purpory explain "<concept>"` or `purpory path "<A>" "<B>"` for focused relationships.
-- After modifying code, run `purpory update`.
-<!-- purpory:end -->

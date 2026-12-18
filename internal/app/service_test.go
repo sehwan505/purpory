@@ -8,25 +8,17 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/sehwan505/purpory/internal/graph"
 	"github.com/sehwan505/purpory/internal/memory"
-	contextprepare "github.com/sehwan505/purpory/internal/prepare"
 	"github.com/sehwan505/purpory/internal/project"
 	"github.com/sehwan505/purpory/internal/store"
 )
 
-type fixedObserver struct{ workspace project.Workspace }
-
-func (f fixedObserver) Observe(context.Context, string) (project.Workspace, error) {
-	return f.workspace, nil
-}
-
-func openTestService(t *testing.T, root, database, id string) *Service {
+func openTestService(t *testing.T, database, id string) *Service {
 	t.Helper()
-	if _, err := RegisterProject(context.Background(), root, database, id, ""); err != nil {
+	if _, err := AddProject(context.Background(), database, id, "", ""); err != nil {
 		t.Fatal(err)
 	}
-	service, err := Open(context.Background(), root, database, id)
+	service, err := Open(context.Background(), database, id)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -35,10 +27,9 @@ func openTestService(t *testing.T, root, database, id string) *Service {
 	return service
 }
 
-func TestOpenRequiresExplicitProjectRegistration(t *testing.T) {
-	root := t.TempDir()
+func TestOpenRequiresRegisteredProjectAndNoDirectory(t *testing.T) {
 	database := filepath.Join(t.TempDir(), "purpory.db")
-	if _, err := Open(context.Background(), root, database, ""); !errors.Is(err, project.ErrNotRegistered) {
+	if _, err := Open(context.Background(), database, ""); !errors.Is(err, project.ErrNotRegistered) {
 		t.Fatalf("Open error = %v, want project not registered", err)
 	}
 	stored, err := store.Open(context.Background(), database)
@@ -52,233 +43,98 @@ func TestOpenRequiresExplicitProjectRegistration(t *testing.T) {
 	}
 }
 
-func TestOpenResolvesRegisteredProjectFromChildDirectory(t *testing.T) {
-	root := t.TempDir()
-	child := filepath.Join(root, "notes")
-	if err := os.Mkdir(child, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	database := filepath.Join(t.TempDir(), "purpory.db")
-	if _, err := RegisterProject(context.Background(), root, database, "demo", "Demo"); err != nil {
-		t.Fatal(err)
-	}
-	service, err := Open(context.Background(), child, database, "")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer service.Close()
-	resolvedRoot, err := filepath.EvalSymlinks(root)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if status := service.Status(); status.Project.ID != "demo" || status.Project.Root != resolvedRoot || service.activeRoot == status.Project.Root {
-		t.Fatalf("unexpected active project: %#v", status.Project)
-	}
-}
+func TestRememberGetLinkAndOneStepQuery(t *testing.T) {
+	ctx := context.Background()
+	service := openTestService(t, filepath.Join(t.TempDir(), "context.db"), "demo")
 
-func TestResourceRootSkipsMissingView(t *testing.T) {
-	live := t.TempDir()
-	missing := filepath.Join(t.TempDir(), "missing")
-	resource := project.Resource{Views: []project.View{
-		{Root: missing, Available: true},
-		{Root: live, Available: true},
-	}}
-	if got := resourceRoot(resource, missing); got != live {
-		t.Fatalf("resource root = %q, want %q", got, live)
-	}
-}
-
-func TestWorkspaceObserverKeepsCoreDomainNeutral(t *testing.T) {
-	root := t.TempDir()
-	want := project.Workspace{
-		Project: project.Project{ID: "studio", Name: "Studio", Root: root},
-		Resources: []project.Resource{{
-			ID: "camera", Provider: "media", Label: "Camera", Identity: "camera:one",
-			Views: []project.View{{ID: "shoot", Root: root, Available: true}},
-		}},
-	}
-	database := filepath.Join(t.TempDir(), "purpory.db")
-	if _, err := registerProject(context.Background(), root, database, "", "", fixedObserver{want}); err != nil {
+	value := "Use SQLite for single-file local memory."
+	source := "docs/adr-001.md"
+	if _, err := service.Remember(ctx, "decision.database", memory.Decision, &value, &source); err != nil {
 		t.Fatal(err)
 	}
-	service, err := OpenWithObserver(context.Background(), root, database, "", fixedObserver{want})
-	if err != nil {
+	related := "Run weekly vacuum via purpory maintenance."
+	if _, err := service.Remember(ctx, "ops.maintenance", memory.Note, &related, nil); err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = service.Close() })
-	got, err := service.store.Workspace(context.Background(), service.project)
-	if err != nil || len(got.Resources) != 1 || got.Resources[0].Provider != "media" || got.Resources[0].Views[0].ID != "shoot" {
-		t.Fatalf("domain observer was not preserved: %#v, %v", got, err)
-	}
-}
-
-func TestPrepareReturnsHintMap(t *testing.T) {
-	root := t.TempDir()
-	service := openTestService(t, root, filepath.Join(t.TempDir(), "context.db"), "demo")
-	value := "PostgreSQL is the transactional source of truth."
-	if _, err := service.Remember(context.Background(), "decision.database", memory.Decision, &value, nil); err != nil {
-		t.Fatal(err)
-	}
-	request := contextprepare.Request{Message: "database", SessionID: "codex:one", WorkingDirectory: root, TokenBudget: 512}
-
-	result, err := service.PrepareContext(context.Background(), request)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if result.Action != "retrieve" || result.SchemaVersion != 1 || result.Hints == nil || len(result.Hints.Nodes) != 1 || result.Hints.Nodes[0].Path != "decision.database" {
-		t.Fatalf("unexpected preparation: %#v", result)
-	}
-	if rendered := contextprepare.RenderHintMap(result.Hints); strings.Contains(rendered, value) || !strings.Contains(rendered, "purpory explain") {
-		t.Fatalf("hint leaked content or was not navigable: %q", rendered)
-	}
-
-}
-
-func TestPrepareHintMapUsesTypedPPRRankingAndBudget(t *testing.T) {
-	nodes := []graph.Node{
-		{ID: "intent:semantic", Label: "game.lol.play-rule", Kind: graph.KindIntent, Subkind: "decision", Ref: "game.lol.play-rule", Owner: graph.OwnerDurable, State: graph.StateActive, Content: "semantic"},
-		{ID: "knowledge:exact", Label: "game.lol.items", Kind: graph.KindKnowledge, Subkind: "note", Ref: "game.lol.items", Owner: graph.OwnerDurable, State: graph.StateActive, Content: "exact"},
-		{ID: "knowledge:related", Label: "product.discovery", Kind: graph.KindKnowledge, Subkind: "note", Ref: "product.discovery", Owner: graph.OwnerDurable, State: graph.StateActive, Content: "related"},
-		{ID: "material:file:guide.md", Label: "guide.md", Kind: graph.KindMaterial, State: graph.StateActive, MaterialURI: "file:guide.md"},
-	}
-	edges := []graph.Edge{{SourceID: "intent:semantic", TargetID: "knowledge:exact", Relation: graph.RelationRealizedBy}}
-	hints := prepareHintMap(
-		[]graph.Rank{{NodeID: "intent:semantic", Score: 0.4}, {NodeID: "knowledge:exact", Score: 0.3}, {NodeID: "knowledge:related", Score: 0.2}},
-		nodes, edges, []semanticMatch{{node: nodes[0], score: 0.9}}, []string{"knowledge:exact"}, nil, 512,
-	)
-	if hints == nil || len(hints.Nodes) != 3 || hints.Nodes[0].Match != "semantic-seed" || hints.Nodes[1].Match != "exact-seed" || hints.Nodes[2].Match != "typed-ppr" || hints.Nodes[0].Path != "game.lol.play-rule" || len(hints.Edges) != 1 || contextprepare.EstimateTokens(contextprepare.RenderHintMap(hints)) > 512 {
-		t.Fatalf("unexpected hint map: %#v", hints)
-	}
-}
-
-func TestPrepareHintMapPrioritizesRecentGraphNeighbor(t *testing.T) {
-	nodes := []graph.Node{
-		{ID: "knowledge:recent", Label: "recent", Kind: graph.KindKnowledge, Owner: graph.OwnerDurable, State: graph.StateActive, Content: "opened"},
-		{ID: "knowledge:neighbor", Label: "neighbor", Kind: graph.KindKnowledge, Owner: graph.OwnerDurable, State: graph.StateActive, Content: "next"},
-	}
-	edges := []graph.Edge{{SourceID: "knowledge:recent", TargetID: "knowledge:neighbor", Relation: "calls"}}
-	ranked := graph.TypedPPR(nodes, edges, pprSeeds(nil, nil, []string{"knowledge:recent"}))
-	hints := prepareHintMap(
-		ranked, nodes, edges, nil, nil, []string{"knowledge:recent"}, 512,
-	)
-	if hints == nil || len(hints.Nodes) != 1 || hints.Nodes[0].ID != "knowledge:neighbor" || hints.Nodes[0].Match != "typed-ppr" {
-		t.Fatalf("recent graph neighbor was not prioritized: %#v", hints)
-	}
-}
-
-func TestPrepareSkipsMissingEvidence(t *testing.T) {
-	root := t.TempDir()
-	service := openTestService(t, root, filepath.Join(t.TempDir(), "context.db"), "demo")
-	source := "@repo/src/auth"
-	if _, err := service.Remember(context.Background(), "intent.auth-review", memory.Decision, nil, &source); err != nil {
-		t.Fatal(err)
-	}
-	query := "unrelated"
-	result, err := service.PrepareContext(context.Background(), contextprepare.Request{
-		Message: query, SessionID: "agent", WorkingDirectory: root,
-		TokenBudget: 512,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if result.Action != "skip" || result.Hints != nil {
-		t.Fatalf("active path forced invalid evidence: %#v", result)
-	}
-}
-
-func TestIntentGraphLinksMaterialEvidence(t *testing.T) {
-	root := t.TempDir()
-	if err := os.WriteFile(filepath.Join(root, "release.md"), []byte("# Release\nShip from tagged builds.\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	service := openTestService(t, root, filepath.Join(t.TempDir(), "context.db"), "demo")
-	if _, err := service.Update(context.Background()); err != nil {
-		t.Fatal(err)
-	}
-	value := "Release artifacts must come from tagged builds."
-	if _, err := service.Remember(context.Background(), "intent.release", memory.Decision, &value, nil); err != nil {
-		t.Fatal(err)
-	}
-	link := graph.Link{SourceKind: "intent", SourceRef: "intent.release", Relation: graph.RelationRealizedBy, TargetKind: "material", TargetRef: "file:release.md"}
-	if err := service.store.SaveLink(context.Background(), "demo", link); err != nil {
+	if _, err := service.Link(ctx, "decision.database", "ops.maintenance", "supports"); err != nil {
 		t.Fatal(err)
 	}
 
-	graphState, err := service.contextGraph(context.Background())
-	if err != nil || len(graphState.nodes) < 2 || len(graphState.edges) == 0 || graphState.nodes[0].Kind != "intent" {
-		t.Fatalf("intent graph missing: %#v %v", graphState, err)
+	got, err := service.Get(ctx, "decision.database")
+	if err != nil || got.Memory == nil || got.Memory.Value == nil || *got.Memory.Value != value || got.Memory.Source == nil || *got.Memory.Source != source || len(got.Links) != 1 {
+		t.Fatalf("get mismatch: %#v %v", got, err)
 	}
-	explanation, err := service.Explain(context.Background(), "intent.release")
-	if err != nil || explanation.Memory == nil || explanation.Graph == nil || explanation.Graph.Node.Content != value || len(explanation.Graph.Connections) != 1 || explanation.Graph.Connections[0].Node.Content != "" {
-		t.Fatalf("intent explanation missing evidence: %#v %v", explanation, err)
+
+	found, err := service.Query(ctx, "SQLite", 5)
+	if err != nil || len(found.Matches) < 2 {
+		t.Fatalf("query did not return memory and linked neighbor: %#v %v", found, err)
 	}
-	path, err := service.Path(context.Background(), "intent.release", "file:release.md")
-	if err != nil || len(path.Nodes) != 2 || len(path.Edges) != 1 {
-		t.Fatalf("intent path missing: %#v %v", path, err)
+	if found.Matches[0].Key != "decision.database" || found.Matches[0].Value != value || found.Matches[0].Source != source {
+		t.Fatalf("query did not return 1-step value and source: %#v", found.Matches[0])
 	}
-	for _, node := range path.Nodes {
-		if node.Content != "" {
-			t.Fatalf("path loaded node content: %#v", node)
+	foundLinked := false
+	for _, match := range found.Matches {
+		if match.Key == "ops.maintenance" {
+			foundLinked = true
 		}
 	}
+	if !foundLinked {
+		t.Fatalf("linked memory was not surfaced by PPR: %#v", found.Matches)
+	}
 
+	removed, err := service.Unlink(ctx, "decision.database", "ops.maintenance", "")
+	if err != nil || !removed {
+		t.Fatalf("unlink failed: %v %v", removed, err)
+	}
+	links, err := service.Links(ctx, "decision.database")
+	if err != nil || len(links) != 0 {
+		t.Fatalf("links remained after unlink: %#v %v", links, err)
+	}
 }
 
-func TestUpdateDiscoversMaterialsIncrementally(t *testing.T) {
+func TestIngestDiscoversMaterialsOptionallyAndIncrementally(t *testing.T) {
+	ctx := context.Background()
 	root := t.TempDir()
 	readme := filepath.Join(root, "README.md")
-	java := filepath.Join(root, "Demo.java")
+	notes := filepath.Join(root, "notes.txt")
 	if err := os.WriteFile(readme, []byte("# Purpose\nProject context for everyone.\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(java, []byte("class Demo {}\n"), 0o600); err != nil {
+	if err := os.WriteFile(notes, []byte("Release checklist and milestones.\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	service := openTestService(t, root, filepath.Join(t.TempDir(), "context.db"), "demo")
+	service := openTestService(t, filepath.Join(t.TempDir(), "context.db"), "demo")
 
-	first, err := service.Update(context.Background())
+	first, err := service.Ingest(ctx, root)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if first.MaterialCount != 2 || first.Processed != 2 || first.Changes.Added != 2 {
-		t.Fatalf("unexpected first update: %#v", first)
+		t.Fatalf("unexpected first ingest: %#v", first)
 	}
-	second, err := service.Update(context.Background())
+	second, err := service.Ingest(ctx, root)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if second.Processed != 0 || second.Changes.Unchanged != 2 || second.EntityCount != first.EntityCount {
-		t.Fatalf("unexpected unchanged update: %#v", second)
+		t.Fatalf("unexpected unchanged ingest: %#v", second)
 	}
-	query, err := service.Query(context.Background(), "Project context for everyone", 10)
-	foundSection := ""
-	for _, node := range query.Nodes {
-		if node.Kind == graph.KindKnowledge && node.Subkind == "section" && node.Label == "Purpose" && node.Content == "" {
-			foundSection = node.ID
-		}
+	query, err := service.Query(ctx, "Project context for everyone", 10)
+	if err != nil || len(query.Matches) == 0 || !strings.Contains(query.Matches[0].Value, "Project context for everyone") {
+		t.Fatalf("ingested document missing from query: %#v, %v", query, err)
 	}
-	if err != nil || foundSection == "" {
-		t.Fatalf("document context missing: %#v, %v", query, err)
-	}
-	explained, err := service.Explain(context.Background(), foundSection)
-	if err != nil || explained.Graph == nil || !strings.Contains(explained.Graph.Node.Content, "Project context for everyone") {
-		t.Fatalf("selected document evidence missing: %#v, %v", explained, err)
-	}
-	graphState, err := service.contextGraph(context.Background())
-	if err != nil || len(graphState.nodes) == 0 || len(graphState.edges) == 0 {
-		t.Fatalf("context graph missing: %#v, %v", graphState, err)
-	}
+
 	if err := os.WriteFile(readme, []byte("# Intent\nDomain-neutral project context.\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Remove(java); err != nil {
+	if err := os.Remove(notes); err != nil {
 		t.Fatal(err)
 	}
-	third, err := service.Update(context.Background())
+	third, err := service.Ingest(ctx, root)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if third.Changes.Modified != 1 || third.Changes.Removed != 1 || third.Processed != 1 {
-		t.Fatalf("unexpected changed update: %#v", third)
+		t.Fatalf("unexpected changed ingest: %#v", third)
 	}
 }

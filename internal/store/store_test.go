@@ -11,7 +11,6 @@ import (
 	"github.com/sehwan505/purpory/internal/graph"
 	"github.com/sehwan505/purpory/internal/material"
 	"github.com/sehwan505/purpory/internal/memory"
-	contextprepare "github.com/sehwan505/purpory/internal/prepare"
 	"github.com/sehwan505/purpory/internal/project"
 )
 
@@ -22,7 +21,7 @@ func TestOpenReadOnly(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := project.Project{ID: "demo", Name: "Demo", Root: "/demo"}
+	want := project.Project{ID: "demo", Name: "Demo", Description: "Core notes"}
 	if err := database.SaveProject(ctx, want); err != nil {
 		t.Fatal(err)
 	}
@@ -55,14 +54,14 @@ func TestOpenReadOnly(t *testing.T) {
 	}
 }
 
-func TestMaintainRemovesOnlyOrphanEmbeddings(t *testing.T) {
+func TestMaintainRemovesOnlyOrphanEmbeddingsAndPrunesHistory(t *testing.T) {
 	ctx := context.Background()
 	database, err := Open(ctx, filepath.Join(t.TempDir(), "context.db"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = database.Close() })
-	current := project.Project{ID: "demo", Name: "Demo", Root: "/demo"}
+	current := project.Project{ID: "demo", Name: "Demo"}
 	if err := database.SaveProject(ctx, current); err != nil {
 		t.Fatal(err)
 	}
@@ -80,39 +79,20 @@ func TestMaintainRemovesOnlyOrphanEmbeddings(t *testing.T) {
 	if err := database.SaveEmbedding(ctx, current.ID, "knowledge:gone", "gone", "test", []float64{1}); err != nil {
 		t.Fatal(err)
 	}
-	if err := database.SaveSession(ctx, current.ID, "", "hermes:history", "hermes", "ended"); err != nil {
-		t.Fatal(err)
-	}
-	navigation := make([]contextprepare.NavigationEvent, 105)
-	var reviewedVersionID int64
-	for index := range navigation {
+	for index := 0; index < 105; index++ {
 		updated := fmt.Sprintf("Keep this memory, revision %d.", index+1)
 		version, err := memory.New(current.ID, entry.Key, memory.Decision, &updated, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
-		saved, err := database.SaveMemory(ctx, version)
-		if err != nil {
+		if _, err := database.SaveMemory(ctx, version); err != nil {
 			t.Fatal(err)
 		}
-		if index == 0 {
-			reviewedVersionID = saved.VersionID
-		}
-		navigation[index] = contextprepare.NavigationEvent{Action: "query", TargetNodeID: graph.ReferenceID(graph.KindIntent, entry.Key)}
-	}
-	if err := database.AppendNavigation(ctx, current.ID, "hermes:history", navigation); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := database.db.ExecContext(ctx, `
-		INSERT INTO needs_reviews(project_id, key, status, source_type, source_id, content_hash, reason, outcome, result_version_id, resolved_at)
-		VALUES (?, ?, 'resolved', 'test', 'history', 'reviewed', 'retain reviewed revision', 'keep', ?, unixepoch())
-	`, current.ID, entry.Key, reviewedVersionID); err != nil {
-		t.Fatal(err)
 	}
 
 	const historyLimit = 100
 	result, err := database.Maintain(ctx, historyLimit)
-	if err != nil || result.OrphanEmbeddings != 1 || result.PrunedMemoryVersions != 5 || result.PrunedNavigationEvents != 5 || result.BytesBefore <= 0 || result.BytesAfter <= 0 {
+	if err != nil || result.OrphanEmbeddings != 1 || result.PrunedMemoryVersions != 6 || result.BytesBefore <= 0 || result.BytesAfter <= 0 {
 		t.Fatalf("maintenance = %#v, %v", result, err)
 	}
 	embeddings, err := database.Embeddings(ctx, current.ID, "test")
@@ -120,194 +100,63 @@ func TestMaintainRemovesOnlyOrphanEmbeddings(t *testing.T) {
 		t.Fatalf("embeddings after maintenance = %#v, %v", embeddings, err)
 	}
 	versions, err := database.MemoryVersions(ctx, current.ID, entry.Key)
-	if err != nil || len(versions) != historyLimit+1 || versions[0].Value == nil || *versions[0].Value != "Keep this memory, revision 105." || versions[len(versions)-1].Value == nil || *versions[len(versions)-1].Value != value {
+	if err != nil || len(versions) != historyLimit || versions[0].Value == nil || *versions[0].Value != "Keep this memory, revision 105." || versions[len(versions)-1].Value == nil || *versions[len(versions)-1].Value != value {
 		t.Fatalf("versions after maintenance = %d, %v", len(versions), err)
-	}
-	reviewedFound := false
-	for _, version := range versions {
-		reviewedFound = reviewedFound || version.ID == reviewedVersionID
-	}
-	if !reviewedFound {
-		t.Fatal("reviewed memory version was pruned")
-	}
-	if events, err := database.Navigation(ctx, current.ID, "hermes:history", historyLimit); err != nil || len(events) != historyLimit {
-		t.Fatalf("navigation events after maintenance = %d, %v", len(events), err)
 	}
 }
 
-func TestNavigationTrailPreservesOrderRepeatsAndSessionBoundary(t *testing.T) {
+func TestProjectRoundTripAndResolution(t *testing.T) {
 	ctx := context.Background()
 	database, err := Open(ctx, filepath.Join(t.TempDir(), "context.db"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = database.Close() })
-	current := project.Project{ID: "demo", Name: "Demo", Root: "/demo"}
-	if err := database.SaveProject(ctx, current); err != nil {
-		t.Fatal(err)
-	}
-	for _, sessionID := range []string{"codex:one", "codex:two"} {
-		if err := database.SaveSession(ctx, current.ID, "", sessionID, "codex", "active"); err != nil {
-			t.Fatal(err)
-		}
-	}
-	want := []contextprepare.NavigationEvent{
-		{Action: "query", TargetNodeID: "intent:one"},
-		{Action: "explain", TargetNodeID: "intent:two"},
-		{Action: "explain", TargetNodeID: "intent:one"},
-	}
-	if err := database.AppendNavigation(ctx, current.ID, "codex:one", want); err != nil {
-		t.Fatal(err)
-	}
-	if err := database.AppendNavigation(ctx, current.ID, "codex:two", []contextprepare.NavigationEvent{{Action: "query", TargetNodeID: "intent:other"}, {Action: "explain", TargetNodeID: "intent:one"}}); err != nil {
-		t.Fatal(err)
-	}
-	got, err := database.Navigation(ctx, current.ID, "codex:one", 8)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(got) != 3 || got[0].TargetNodeID != "intent:one" || got[1].TargetNodeID != "intent:two" || got[2].TargetNodeID != "intent:one" || got[0].ID <= got[1].ID {
-		t.Fatalf("unexpected newest-first trail: %#v", got)
+
+	if _, err := database.ResolveProject(ctx, ""); !errors.Is(err, project.ErrNotRegistered) {
+		t.Fatalf("empty resolve = %v, want ErrNotRegistered", err)
 	}
 
-}
-
-func TestProjectRoundTrip(t *testing.T) {
-	ctx := context.Background()
-	store, err := Open(ctx, filepath.Join(t.TempDir(), "context.db"))
-	if err != nil {
+	first := project.Project{ID: "demo", Name: "Purpory", Description: "Personal notes"}
+	if err := database.SaveProject(ctx, first); err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() {
-		if err := store.Close(); err != nil {
-			t.Error(err)
-		}
-	})
-
-	want := project.Project{ID: "demo", Name: "Purpory", Root: "/projects/purpory"}
-	if err := store.SaveProject(ctx, want); err != nil {
-		t.Fatal(err)
+	got, err := database.Project(ctx, first.ID)
+	if err != nil || got != first {
+		t.Fatalf("project mismatch: got %#v, want %#v, err=%v", got, first, err)
 	}
-	got, err := store.Project(ctx, want.ID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if got != want {
-		t.Fatalf("project mismatch: got %#v, want %#v", got, want)
+	// Single registered project resolves automatically.
+	if resolved, err := database.ResolveProject(ctx, ""); err != nil || resolved != first {
+		t.Fatalf("single project resolve = %#v, %v", resolved, err)
 	}
 
-	_, err = store.Project(ctx, "missing")
-	if err == nil {
-		t.Fatal("missing project returned no error")
+	second := project.Project{ID: "work", Name: "Work"}
+	if err := database.SaveProject(ctx, second); err != nil {
+		t.Fatal(err)
 	}
-	removed, err := store.RemoveProject(ctx, want.ID)
+	if _, err := database.ResolveProject(ctx, ""); !errors.Is(err, project.ErrAmbiguous) {
+		t.Fatalf("ambiguous resolve = %v, want ErrAmbiguous", err)
+	}
+	if _, err := database.SetDefaultProject(ctx, second.ID); err != nil {
+		t.Fatal(err)
+	}
+	if resolved, err := database.ResolveProject(ctx, ""); err != nil || resolved != second {
+		t.Fatalf("default project resolve = %#v, %v", resolved, err)
+	}
+	if resolved, err := database.ResolveProject(ctx, first.ID); err != nil || resolved != first {
+		t.Fatalf("explicit project override = %#v, %v", resolved, err)
+	}
+
+	removed, err := database.RemoveProject(ctx, second.ID)
 	if err != nil || !removed {
 		t.Fatalf("remove project = %v, %v", removed, err)
 	}
-	if _, err := store.Project(ctx, want.ID); err == nil {
+	if _, err := database.Project(ctx, second.ID); err == nil {
 		t.Fatal("removed project remained registered")
 	}
-	if err := store.SaveProject(ctx, want); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := store.Project(ctx, want.ID); err != nil {
-		t.Fatalf("project was not re-registered: %v", err)
-	}
-}
-
-func TestMigrationFollowsLegacyVersions(t *testing.T) {
-	ctx := context.Background()
-	path := filepath.Join(t.TempDir(), "context.db")
-	database, err := Open(ctx, path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	legacyProject := project.Project{ID: "legacy", Name: "Legacy", Root: "/legacy"}
-	legacyResource := project.Resource{ID: "repo", Provider: "git", Label: "Repo", Identity: "/legacy/.git", Views: []project.View{{ID: "view", Root: "/legacy", Available: true}}}
-	if err := database.SaveProject(ctx, legacyProject); err != nil {
-		t.Fatal(err)
-	}
-	if err := database.SaveWorkspace(ctx, legacyProject.ID, []project.Resource{legacyResource}); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := database.db.ExecContext(ctx, `UPDATE projects SET embedding_model = 'legacy-embed' WHERE id = ?`, legacyProject.ID); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := database.db.ExecContext(ctx, `
-		DROP TABLE view_observations;
-		DROP TABLE resource_observations;
-		DELETE FROM settings WHERE key = 'model.embedding';
-		DELETE FROM schema_migrations WHERE version IN (17, 18, 19);
-	`); err != nil {
-		t.Fatal(err)
-	}
-	for version := 2; version <= 16; version++ {
-		if _, err := database.db.ExecContext(ctx, `INSERT OR IGNORE INTO schema_migrations(version) VALUES (?)`, version); err != nil {
-			t.Fatal(err)
-		}
-	}
-	if err := database.Close(); err != nil {
-		t.Fatal(err)
-	}
-	database, err = Open(ctx, path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer database.Close()
-	var tables int
-	if err := database.db.QueryRowContext(ctx, `
-		SELECT count(*) FROM sqlite_master
-		WHERE type = 'table' AND name IN ('resource_observations', 'view_observations')
-	`).Scan(&tables); err != nil || tables != 2 {
-		t.Fatalf("migration 17 was not applied after legacy versions: %d %v", tables, err)
-	}
-	var backfilled int
-	if err := database.db.QueryRowContext(ctx, `SELECT count(*) FROM resource_observations WHERE id = ?`, legacyResource.ID).Scan(&backfilled); err != nil || backfilled != 1 {
-		t.Fatalf("legacy Resource was not backfilled: %d %v", backfilled, err)
-	}
-	model, found, err := database.Setting(ctx, "model.embedding")
-	if err != nil || !found || model != "legacy-embed" {
-		t.Fatalf("legacy embedding setting was not migrated: %q %v %v", model, found, err)
-	}
-}
-
-func TestMigrateGeneralizesAgentChangeLog(t *testing.T) {
-	ctx := context.Background()
-	path := filepath.Join(t.TempDir(), "agent_log.db")
-	database, err := Open(ctx, path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := database.SaveProject(ctx, project.Project{ID: "demo", Name: "Demo", Root: "/demo"}); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := database.db.ExecContext(ctx, `
-		DROP TABLE agent_change_log;
-		CREATE TABLE agent_change_log (
-			id INTEGER PRIMARY KEY, project_id TEXT NOT NULL, session_id TEXT NOT NULL,
-			entity TEXT NOT NULL CHECK (entity IN ('knowledge', 'edge')), entity_key TEXT NOT NULL,
-			action TEXT NOT NULL CHECK (action IN ('set', 'delete', 'link', 'unlink')),
-			before_json TEXT NOT NULL CHECK (json_valid(before_json)),
-			after_json TEXT NOT NULL CHECK (json_valid(after_json)), created_at INTEGER NOT NULL DEFAULT (unixepoch())
-		) STRICT;
-		CREATE INDEX agent_change_log_project_id ON agent_change_log(project_id, id);
-		INSERT INTO agent_change_log(project_id, session_id, entity, entity_key, action, before_json, after_json)
-		VALUES ('demo', 'codex:test', 'knowledge', 'policy.test', 'set', 'null', '{}');
-		DELETE FROM schema_migrations WHERE version = 26;
-	`); err != nil {
-		t.Fatal(err)
-	}
-	if err := database.Close(); err != nil {
-		t.Fatal(err)
-	}
-	database, err = Open(ctx, path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer database.Close()
-	var entity string
-	if err := database.db.QueryRowContext(ctx, `SELECT entity FROM agent_change_log`).Scan(&entity); err != nil || entity != "memory" {
-		t.Fatalf("agent log entity was not migrated: %q %v", entity, err)
+	// Removing default clears default.project and falls back to the single remaining project.
+	if resolved, err := database.ResolveProject(ctx, ""); err != nil || resolved != first {
+		t.Fatalf("fallback resolve after removing default = %#v, %v", resolved, err)
 	}
 }
 
@@ -318,7 +167,7 @@ func TestProjectsOrdersMostRecentFirst(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = database.Close() })
-	for _, value := range []project.Project{{ID: "old", Name: "Old", Root: "/old"}, {ID: "new", Name: "New", Root: "/new"}} {
+	for _, value := range []project.Project{{ID: "old", Name: "Old"}, {ID: "new", Name: "New"}} {
 		if err := database.SaveProject(ctx, value); err != nil {
 			t.Fatal(err)
 		}
@@ -332,80 +181,77 @@ func TestProjectsOrdersMostRecentFirst(t *testing.T) {
 	}
 }
 
-func TestProjectForWorkspaceUsesRegisteredResourceAndRejectsAmbiguity(t *testing.T) {
+func TestMemoryRoundTripCombinedValueSourceLinksAndFTS(t *testing.T) {
 	ctx := context.Background()
 	database, err := Open(ctx, filepath.Join(t.TempDir(), "context.db"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = database.Close() })
-	resource := project.Resource{ID: "repository", Provider: "git", Identity: "/shared/.git", Views: []project.View{{ID: "primary", Root: "/primary"}}}
-	first := project.Project{ID: "first", Name: "First", Root: "/primary"}
-	if err := database.SaveProject(ctx, first); err != nil {
+	if err := database.SaveProject(ctx, project.Project{ID: "demo", Name: "Demo"}); err != nil {
 		t.Fatal(err)
-	}
-	if err := database.SaveWorkspace(ctx, first.ID, []project.Resource{resource}); err != nil {
-		t.Fatal(err)
-	}
-	observed := project.Workspace{Project: project.Project{Root: "/worktree"}, Resources: []project.Resource{{Provider: "git", Identity: "/shared/.git"}}}
-	got, err := database.ProjectForWorkspace(ctx, observed, "")
-	if err != nil || got.ID != first.ID {
-		t.Fatalf("resource did not resolve project: %#v, %v", got, err)
 	}
 
-	second := project.Project{ID: "second", Name: "Second", Root: "/second"}
-	if err := database.SaveProject(ctx, second); err != nil {
+	content := "Use SQLite for local durable memory"
+	source := "docs/architecture.md#storage"
+	first, err := memory.New("demo", "decision.database", memory.Decision, &content, &source)
+	if err != nil {
 		t.Fatal(err)
 	}
-	if err := database.SaveWorkspace(ctx, second.ID, []project.Resource{resource}); err != nil {
+	created, err := database.SaveMemory(ctx, first)
+	if err != nil || created.Action != "created" || created.VersionID == 0 {
+		t.Fatalf("unexpected create result: %#v %v", created, err)
+	}
+	unchanged, err := database.SaveMemory(ctx, first)
+	if err != nil || unchanged.Action != "unchanged" {
+		t.Fatalf("unexpected unchanged result: %#v %v", unchanged, err)
+	}
+	got, err := database.Memory(ctx, "demo", first.Key)
+	if err != nil || got.Value == nil || *got.Value != content || got.Source == nil || *got.Source != source {
+		t.Fatalf("memory mismatch: %#v %v", got, err)
+	}
+	ids, err := database.SearchFTS(ctx, "demo", "SQLite durable", 10)
+	if err != nil || len(ids) != 1 || ids[0] != graph.ReferenceID(graph.KindIntent, first.Key) {
+		t.Fatalf("FTS search failed: %#v %v", ids, err)
+	}
+
+	noteVal := "Run vacuum during weekly maintenance"
+	second, err := memory.New("demo", "ops.maintenance", memory.Note, &noteVal, nil)
+	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := database.ProjectForWorkspace(ctx, observed, ""); !errors.Is(err, project.ErrAmbiguous) {
-		t.Fatalf("ambiguous workspace error = %v", err)
+	if _, err := database.SaveMemory(ctx, second); err != nil {
+		t.Fatal(err)
 	}
-	if got, err := database.ProjectForWorkspace(ctx, observed, second.ID); err != nil || got.ID != second.ID {
-		t.Fatalf("explicit project did not resolve ambiguity: %#v, %v", got, err)
+	link, err := database.SaveLink(ctx, "demo", first.Key, second.Key, "supports")
+	if err != nil || link.FromKey != first.Key || link.ToKey != second.Key || link.Relation != "supports" {
+		t.Fatalf("save link failed: %#v %v", link, err)
 	}
-	observed.Project.Root = second.Root
-	if got, err := database.ProjectForWorkspace(ctx, observed, ""); err != nil || got.ID != second.ID {
-		t.Fatalf("working directory did not resolve shared resource: %#v, %v", got, err)
+	links, err := database.Links(ctx, "demo", first.Key)
+	if err != nil || len(links) != 1 || links[0].Relation != "supports" {
+		t.Fatalf("list links failed: %#v %v", links, err)
+	}
+	if deleted, err := database.DeleteMemory(ctx, "demo", first.Key); err != nil || !deleted {
+		t.Fatalf("delete memory = %v, %v", deleted, err)
+	}
+	links, err = database.Links(ctx, "demo", "")
+	if err != nil || len(links) != 0 {
+		t.Fatalf("links not cleaned on memory delete: %#v %v", links, err)
+	}
+	ids, err = database.SearchFTS(ctx, "demo", "SQLite", 10)
+	if err != nil || len(ids) != 0 {
+		t.Fatalf("deleted memory remained in FTS: %#v %v", ids, err)
 	}
 }
 
-func TestProjectForWorkspaceUsesMostSpecificRegisteredRoot(t *testing.T) {
-	ctx := context.Background()
-	directory := t.TempDir()
-	database, err := Open(ctx, filepath.Join(t.TempDir(), "context.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = database.Close() })
-	parent := project.Project{ID: "parent", Name: "Parent", Root: filepath.Dir(directory)}
-	specific := project.Project{ID: "specific", Name: "Specific", Root: directory}
-	for _, value := range []project.Project{parent, specific} {
-		if err := database.SaveProject(ctx, value); err != nil {
-			t.Fatal(err)
-		}
-	}
-	observed := project.Workspace{Project: project.Project{Root: filepath.Join(directory, "child")}}
-	got, err := database.ProjectForWorkspace(ctx, observed, "")
-	if err != nil || got.ID != specific.ID {
-		t.Fatalf("most specific root was not selected: %#v, %v", got, err)
-	}
-}
-
-func TestKnowledgeRoundTrip(t *testing.T) {
+func TestKnowledgeRoundTripAndFTSSync(t *testing.T) {
 	ctx := context.Background()
 	database, err := Open(ctx, filepath.Join(t.TempDir(), "context.db"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = database.Close() })
-	var legacyTables int
-	if err := database.db.QueryRowContext(ctx, `SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = 'links'`).Scan(&legacyTables); err != nil || legacyTables != 0 {
-		t.Fatalf("legacy links table remains: %d, %v", legacyTables, err)
-	}
-	current := project.Project{ID: "demo", Name: "Demo", Root: "/demo"}
+	current := project.Project{ID: "demo", Name: "Demo"}
 	if err := database.SaveProject(ctx, current); err != nil {
 		t.Fatal(err)
 	}
@@ -414,7 +260,7 @@ func TestKnowledgeRoundTrip(t *testing.T) {
 	sectionNodeID := graph.ReferenceID(graph.KindKnowledge, "section")
 	nodes := []graph.Node{
 		{ID: materialNodeID, Label: "README.md", Kind: graph.KindMaterial, Ref: materials[0].URI, MaterialID: "readme", MaterialURI: materials[0].URI},
-		{ID: sectionNodeID, Label: "Purpose", Kind: graph.KindKnowledge, Subkind: "section", Ref: "section", MaterialID: "readme", MaterialURI: materials[0].URI, Locator: "line:3", Content: "Project context"},
+		{ID: sectionNodeID, Label: "Purpose", Kind: graph.KindKnowledge, Subkind: "section", Ref: "section", MaterialID: "readme", MaterialURI: materials[0].URI, Locator: "line:3", Content: "Project context guide"},
 	}
 	claims := []graph.Claim{{MaterialID: "readme", SourceID: materialNodeID, TargetID: sectionNodeID, Relation: "contains"}}
 	edges := []graph.Edge{{SourceID: materialNodeID, TargetID: sectionNodeID, Relation: "contains"}}
@@ -429,164 +275,8 @@ func TestKnowledgeRoundTrip(t *testing.T) {
 	if err != nil || len(gotNodes) != 2 || len(gotClaims) != 1 || gotNodes[1].MaterialID != "readme" {
 		t.Fatalf("knowledge mismatch: %#v, %#v, %v", gotNodes, gotClaims, err)
 	}
-}
-
-func TestUpdateSnapshotPreservesIntentLinks(t *testing.T) {
-	ctx := context.Background()
-	database, err := Open(ctx, filepath.Join(t.TempDir(), "context.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = database.Close() })
-	current := project.Project{ID: "demo", Name: "Demo", Root: "/demo"}
-	if err := database.SaveProject(ctx, current); err != nil {
-		t.Fatal(err)
-	}
-	intentValue := "Accessibility is required."
-	intent, err := memory.New(current.ID, "purpose.accessibility", memory.Decision, &intentValue, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := database.SaveMemory(ctx, intent); err != nil {
-		t.Fatal(err)
-	}
-	link := graph.Link{SourceKind: "intent", SourceRef: "purpose.accessibility", Relation: graph.RelationAppliesTo, TargetKind: "material", TargetRef: "file:README.md"}
-	if err := database.SaveLink(ctx, current.ID, link); err != nil {
-		t.Fatal(err)
-	}
-	value := material.Material{ID: "readme", URI: "file:README.md", MediaType: "text/markdown", Processor: "markdown/v1", Hash: "abc", Size: 10}
-	targetID := graph.ReferenceID(graph.KindMaterial, value.URI)
-	node := graph.Node{ID: targetID, Label: "README.md", Kind: graph.KindMaterial, Ref: value.URI, MaterialID: "readme", MaterialURI: value.URI}
-	if err := database.ReplaceKnowledge(ctx, current.ID, []material.Material{value}, []graph.Node{node}, nil, nil, 0); err != nil {
-		t.Fatal(err)
-	}
-	if err := database.ReplaceKnowledge(ctx, current.ID, nil, nil, nil, nil, 1); err != nil {
-		t.Fatal(err)
-	}
-	graphNodes, graphEdges, err := database.Graph(ctx, current.ID)
-	if err != nil || len(graphEdges) != 1 || graphEdges[0].Owner != graph.OwnerDurable {
-		t.Fatalf("intent edge was lost after update: %#v, %v", graphEdges, err)
-	}
-	if len(graphNodes) != 2 || graphNodes[1].ID != targetID || graphNodes[1].State != graph.StateMissing {
-		t.Fatalf("missing target was not retained: %#v", graphNodes)
-	}
-	if err := database.ReplaceKnowledge(ctx, current.ID, []material.Material{value}, []graph.Node{node}, nil, nil, 2); err != nil {
-		t.Fatal(err)
-	}
-	graphNodes, graphEdges, err = database.Graph(ctx, current.ID)
-	if err != nil || len(graphEdges) != 1 || graphEdges[0].TargetID != targetID || graphNodes[1].State != graph.StateActive {
-		t.Fatalf("intent edge did not reconnect: %#v %#v, %v", graphNodes, graphEdges, err)
-	}
-}
-
-func TestSaveLinkAcceptsOnlyDefinedIntentRelations(t *testing.T) {
-	ctx := context.Background()
-	database, err := Open(ctx, filepath.Join(t.TempDir(), "context.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = database.Close() })
-	if err := database.SaveProject(ctx, project.Project{ID: "demo", Name: "Demo", Root: "/demo"}); err != nil {
-		t.Fatal(err)
-	}
-
-	link := graph.Link{SourceKind: graph.KindIntent, SourceRef: "release.mobile", Relation: graph.RelationDependsOn, TargetKind: graph.KindIntent, TargetRef: "platform.offline"}
-	if err := database.SaveLink(ctx, "demo", link); err != nil {
-		t.Fatal(err)
-	}
-	link.Relation = "related_to"
-	if err := database.SaveLink(ctx, "demo", link); err == nil {
-		t.Fatal("undefined intent relation was accepted")
-	}
-
-	_, edges, err := database.Graph(ctx, "demo")
-	if err != nil || len(edges) != 1 || edges[0].Relation != graph.RelationDependsOn {
-		t.Fatalf("intent relation mismatch: %#v, %v", edges, err)
-	}
-}
-
-func TestMemoryRoundTrip(t *testing.T) {
-	ctx := context.Background()
-	store, err := Open(ctx, filepath.Join(t.TempDir(), "context.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = store.Close() })
-	if err := store.SaveProject(ctx, project.Project{ID: "demo", Name: "Demo", Root: "/demo"}); err != nil {
-		t.Fatal(err)
-	}
-
-	content := "Use SQLite"
-	want, err := memory.New("demo", "decision.database", memory.Decision, &content, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	created, err := store.SaveMemory(ctx, want)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if created.Action != "created" || created.VersionID == 0 {
-		t.Fatalf("unexpected create result: %#v", created)
-	}
-	unchanged, err := store.SaveMemory(ctx, want)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if unchanged.Action != "unchanged" {
-		t.Fatalf("unexpected unchanged result: %#v", unchanged)
-	}
-	got, err := store.Memory(ctx, want.ProjectID, want.Key)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if got.Hash != want.Hash || got.Value == nil || *got.Value != content {
-		t.Fatalf("memory mismatch: %#v", got)
-	}
-	graphNodes, _, err := store.Graph(ctx, want.ProjectID)
-	if err != nil || len(graphNodes) != 1 || graphNodes[0].ID != graph.ReferenceID(graph.KindIntent, want.Key) || graphNodes[0].Owner != graph.OwnerDurable {
-		t.Fatalf("memory graph node mismatch: %#v, %v", graphNodes, err)
-	}
-	versions, err := store.MemoryVersions(ctx, want.ProjectID, want.Key)
-	if err != nil || len(versions) != 1 || versions[0].ID != created.VersionID {
-		t.Fatalf("versions mismatch: %#v, %v", versions, err)
-	}
-	if deleted, err := store.DeleteMemory(ctx, want.ProjectID, want.Key); err != nil || !deleted {
-		t.Fatalf("delete memory = %v, %v", deleted, err)
-	}
-	graphNodes, _, err = store.Graph(ctx, want.ProjectID)
-	if err != nil || len(graphNodes) != 0 {
-		t.Fatalf("deleted memory remained in graph: %#v, %v", graphNodes, err)
-	}
-}
-
-func TestWorkspaceRoundTrip(t *testing.T) {
-	ctx := context.Background()
-	store, err := Open(ctx, filepath.Join(t.TempDir(), "context.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = store.Close() })
-	current := project.Project{ID: "demo", Name: "Demo", Root: "/demo"}
-	if err := store.SaveProject(ctx, current); err != nil {
-		t.Fatal(err)
-	}
-	resource := project.Resource{ID: "resource", Provider: "git", Label: "Demo", Identity: "/git"}
-	view := project.View{ID: "view", Root: "/demo", Branch: "main", Revision: "abc"}
-	resource.Views = []project.View{view}
-	if err := store.SaveWorkspace(ctx, current.ID, []project.Resource{resource}); err != nil {
-		t.Fatal(err)
-	}
-	if err := store.SaveSession(ctx, current.ID, view.ID, "session", "codex", "active"); err != nil {
-		t.Fatal(err)
-	}
-	if err := store.SaveSession(ctx, current.ID, "", "unmapped", "claude", "ended"); err != nil {
-		t.Fatal(err)
-	}
-	workspace, err := store.Workspace(ctx, current)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(workspace.Resources) != 1 || len(workspace.Resources[0].Views) != 1 || len(workspace.Resources[0].Views[0].Sessions) != 1 || len(workspace.UnmappedSessions) != 1 {
-		t.Fatalf("unexpected workspace: %#v", workspace)
+	ids, err := database.SearchFTS(ctx, current.ID, "Project context guide", 10)
+	if err != nil || len(ids) != 1 || ids[0] != sectionNodeID {
+		t.Fatalf("ingested FTS search failed: %#v %v", ids, err)
 	}
 }

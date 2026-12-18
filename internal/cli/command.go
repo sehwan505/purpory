@@ -14,10 +14,9 @@ import (
 
 	product "github.com/sehwan505/purpory/internal/app"
 	"github.com/sehwan505/purpory/internal/memory"
-	contextprepare "github.com/sehwan505/purpory/internal/prepare"
 )
 
-const usage = "usage: purpory [--root PATH] [--db PATH] [--project ID] [--expect-project ID] <setup|project|remember|review|prepare|query|explain|path|explore|embed|update|maintenance|model|session|version>"
+const usage = "usage: purpory [--db PATH] [--project ID] <project|remember|get|link|query|ingest|embed|model|maintenance|version>"
 
 func runCLI(ctx context.Context, service *product.Service, arguments []string, input io.Reader, output io.Writer) error {
 	if len(arguments) == 0 {
@@ -38,7 +37,7 @@ func runCLI(ctx context.Context, service *product.Service, arguments []string, i
 		batch := flags.String("batch", "", "preview or apply a JSON batch file (- for stdin)")
 		apply := flags.Bool("apply", false, "apply a batch after optimistic-hash validation")
 		prefix := flags.String("prefix", "", "key prefix")
-		if err := flags.Parse(arguments[1:]); err != nil {
+		if err := parseFlags(flags, arguments[1:]); err != nil {
 			return err
 		}
 		if *list {
@@ -97,58 +96,78 @@ func runCLI(ctx context.Context, service *product.Service, arguments []string, i
 		}
 		result, err := service.Remember(ctx, flags.Arg(0), memory.Kind(*kind), valuePointer, sourcePointer)
 		return writeJSON(output, result, err)
-	case "review":
-		if len(arguments) >= 2 && arguments[1] == "list" {
-			status := ""
-			if len(arguments) == 3 {
-				status = arguments[2]
-			} else if len(arguments) != 2 {
-				return errors.New("review list accepts at most one status")
-			}
-			result, err := service.NeedsReviews(ctx, status)
-			return writeJSON(output, result, err)
+	case "get":
+		flags := flag.NewFlagSet(command, flag.ContinueOnError)
+		flags.SetOutput(output)
+		jsonOutput := flags.Bool("json", false, "write the memory as JSON")
+		if err := parseFlags(flags, arguments[1:]); err != nil {
+			return err
 		}
-		if len(arguments) >= 3 && arguments[1] == "create" {
-			flags := flag.NewFlagSet("review create", flag.ContinueOnError)
-			flags.SetOutput(output)
-			sourceType := flags.String("source-type", "", "evidence source type")
-			sourceID := flags.String("source-id", "", "evidence source ID")
-			contentHash := flags.String("content-hash", "", "evidence content hash")
-			reason := flags.String("reason", "", "review reason")
-			if err := flags.Parse(arguments[3:]); err != nil {
+		if flags.NArg() != 1 {
+			return errors.New("get requires one key")
+		}
+		result, err := service.Get(ctx, flags.Arg(0))
+		if err != nil {
+			return err
+		}
+		if *jsonOutput {
+			return writeJSON(output, result, nil)
+		}
+		_, err = fmt.Fprintln(output, renderGet(result))
+		return err
+	case "link":
+		flags := flag.NewFlagSet(command, flag.ContinueOnError)
+		flags.SetOutput(output)
+		relation := flags.String("relation", "", "relationship label (default: related_to)")
+		list := flags.Bool("list", false, "list links")
+		deleteLink := flags.Bool("delete", false, "delete a link")
+		jsonOutput := flags.Bool("json", false, "write links as JSON")
+		if err := parseFlags(flags, arguments[1:]); err != nil {
+			return err
+		}
+		if *list {
+			if *deleteLink || flags.NArg() > 1 {
+				return errors.New("link --list accepts at most one key")
+			}
+			key := ""
+			if flags.NArg() == 1 {
+				key = flags.Arg(0)
+			}
+			result, err := service.Links(ctx, key)
+			if err != nil {
 				return err
 			}
-			if flags.NArg() != 0 {
-				return errors.New("review create accepts no extra arguments")
+			if *jsonOutput {
+				return writeJSON(output, result, nil)
 			}
-			result, err := service.CreateNeedsReview(ctx, arguments[2], *sourceType, *sourceID, *contentHash, *reason)
-			return writeJSON(output, result, err)
+			_, err = fmt.Fprintln(output, renderLinks(result))
+			return err
 		}
-		if len(arguments) >= 4 && arguments[1] == "resolve" {
-			id, err := strconv.ParseInt(arguments[2], 10, 64)
-			if err != nil || id <= 0 {
-				return errors.New("review resolve requires a positive review ID")
+		if *deleteLink {
+			if flags.NArg() != 2 {
+				return errors.New("link --delete requires <from-key> and <to-key>")
 			}
-			flags := flag.NewFlagSet("review resolve", flag.ContinueOnError)
-			flags.SetOutput(output)
-			version := flags.Int64("version", 0, "result memory version ID")
-			if err := flags.Parse(arguments[4:]); err != nil {
-				return err
-			}
-			var versionID *int64
-			if *version > 0 {
-				versionID = version
-			}
-			result, err := service.ResolveNeedsReview(ctx, id, arguments[3], versionID)
-			return writeJSON(output, result, err)
+			removed, err := service.Unlink(ctx, flags.Arg(0), flags.Arg(1), *relation)
+			return writeJSON(output, removed, err)
 		}
-		return errors.New("review requires list, create KEY, or resolve ID OUTCOME")
+		if flags.NArg() != 2 {
+			return errors.New("link requires <from-key> and <to-key>")
+		}
+		result, err := service.Link(ctx, flags.Arg(0), flags.Arg(1), *relation)
+		if err != nil {
+			return err
+		}
+		if *jsonOutput {
+			return writeJSON(output, result, nil)
+		}
+		_, err = fmt.Fprintf(output, "%s --%s--> %s\n", result.FromKey, result.Relation, result.ToKey)
+		return err
 	case "query":
 		flags := flag.NewFlagSet(command, flag.ContinueOnError)
 		flags.SetOutput(output)
-		limit := flags.Int("limit", defaultQueryLimit, "maximum navigation candidates")
-		jsonOutput := flags.Bool("json", false, "write the navigation result as JSON")
-		if err := flags.Parse(arguments[1:]); err != nil {
+		limit := flags.Int("limit", defaultQueryLimit, "maximum results")
+		jsonOutput := flags.Bool("json", false, "write the result as JSON")
+		if err := parseFlags(flags, arguments[1:]); err != nil {
 			return err
 		}
 		if flags.NArg() != 1 {
@@ -165,6 +184,38 @@ func runCLI(ctx context.Context, service *product.Service, arguments []string, i
 			return writeJSON(output, result, nil)
 		}
 		_, err = fmt.Fprintln(output, renderQuery(result, *limit))
+		return err
+	case "ingest":
+		flags := flag.NewFlagSet(command, flag.ContinueOnError)
+		flags.SetOutput(output)
+		jsonOutput := flags.Bool("json", false, "write the ingest result as JSON")
+		if err := parseFlags(flags, arguments[1:]); err != nil {
+			return err
+		}
+		if flags.NArg() != 1 {
+			return errors.New("ingest requires one file or directory path")
+		}
+		result, err := service.Ingest(ctx, flags.Arg(0))
+		if err != nil {
+			return err
+		}
+		if *jsonOutput {
+			return writeJSON(output, result, nil)
+		}
+		_, err = fmt.Fprintf(output, "ingested %d materials (%d added, %d modified, %d removed, %d unchanged); extracted %d; %d entities and %d relations",
+			result.MaterialCount, result.Changes.Added, result.Changes.Modified, result.Changes.Removed, result.Changes.Unchanged,
+			result.Processed, result.EntityCount, result.RelationCount)
+		if err == nil && len(result.Warnings) > 0 {
+			_, err = fmt.Fprintf(output, "; %d warnings", len(result.Warnings))
+		}
+		if err == nil {
+			_, err = fmt.Fprintln(output)
+		}
+		for _, warning := range result.Warnings {
+			if err == nil {
+				_, err = fmt.Fprintf(output, "warning: %s\n", warning)
+			}
+		}
 		return err
 	case "embed":
 		if len(arguments) == 2 && arguments[1] == "status" {
@@ -183,114 +234,9 @@ func runCLI(ctx context.Context, service *product.Service, arguments []string, i
 		}
 		result, err := service.SyncEmbeddings(ctx, limit)
 		return writeJSON(output, result, err)
-	case "prepare":
-		flags := flag.NewFlagSet(command, flag.ContinueOnError)
-		flags.SetOutput(output)
-		cwd := flags.String("cwd", "", "active working directory")
-		session := flags.String("session", "", "agent session ID")
-		budget := flags.Int("budget", 2_000, "context token budget")
-		jsonOutput := flags.Bool("json", false, "write the full result as JSON")
-		if err := flags.Parse(arguments[1:]); err != nil {
-			return err
-		}
-		if flags.NArg() != 1 {
-			return errors.New("prepare requires one message")
-		}
-		result, err := service.PrepareContext(ctx, contextprepare.Request{
-			Message: flags.Arg(0), SessionID: *session, WorkingDirectory: *cwd,
-			TokenBudget: *budget,
-		})
-		if err != nil {
-			return err
-		}
-		if *jsonOutput {
-			return writeJSON(output, result, nil)
-		}
-		switch result.Action {
-		case "retrieve":
-			_, err = fmt.Fprintln(output, contextprepare.RenderHintMap(result.Hints))
-			return err
-		default:
-			return nil
-		}
-	case "explain":
-		flags := flag.NewFlagSet(command, flag.ContinueOnError)
-		flags.SetOutput(output)
-		jsonOutput := flags.Bool("json", false, "write the full result as JSON")
-		if err := flags.Parse(arguments[1:]); err != nil {
-			return err
-		}
-		if flags.NArg() < 1 {
-			return errors.New("explain requires at least one key or node")
-		}
-		if !*jsonOutput && flags.NArg() > defaultQueryLimit {
-			return fmt.Errorf("explain accepts at most %d nodes; use --json for an explicit full export", defaultQueryLimit)
-		}
-		result, err := service.ExplainMany(ctx, flags.Args())
-		if err != nil {
-			return err
-		}
-		if *jsonOutput {
-			return writeJSON(output, result, nil)
-		}
-		_, err = fmt.Fprintln(output, renderExplanations(result))
-		return err
-	case "path":
-		flags := flag.NewFlagSet(command, flag.ContinueOnError)
-		flags.SetOutput(output)
-		jsonOutput := flags.Bool("json", false, "write the full result as JSON")
-		if err := flags.Parse(arguments[1:]); err != nil {
-			return err
-		}
-		if flags.NArg() != 2 {
-			return errors.New("path requires source and target")
-		}
-		result, err := service.Path(ctx, flags.Arg(0), flags.Arg(1))
-		if err != nil {
-			return err
-		}
-		if *jsonOutput {
-			return writeJSON(output, result, nil)
-		}
-		_, err = fmt.Fprintln(output, renderPath(result))
-		return err
-	case "explore":
-		return runExplorationCommand(ctx, service, arguments[1:], output)
-	case "update":
-		flags := flag.NewFlagSet(command, flag.ContinueOnError)
-		flags.SetOutput(output)
-		jsonOutput := flags.Bool("json", false, "write the update result as JSON")
-		if err := flags.Parse(arguments[1:]); err != nil {
-			return err
-		}
-		if flags.NArg() != 0 {
-			return errors.New("update accepts no positional arguments")
-		}
-		result, err := service.Update(ctx)
-		if err != nil {
-			return err
-		}
-		if *jsonOutput {
-			return writeJSON(output, result, nil)
-		}
-		_, err = fmt.Fprintf(output, "updated %d materials (%d added, %d modified, %d removed, %d unchanged); extracted %d; %d entities and %d relations",
-			result.MaterialCount, result.Changes.Added, result.Changes.Modified, result.Changes.Removed, result.Changes.Unchanged,
-			result.Processed, result.EntityCount, result.RelationCount)
-		if err == nil && len(result.Warnings) > 0 {
-			_, err = fmt.Fprintf(output, "; %d warnings", len(result.Warnings))
-		}
-		if err == nil {
-			_, err = fmt.Fprintln(output)
-		}
-		for _, warning := range result.Warnings {
-			if err == nil {
-				_, err = fmt.Fprintf(output, "warning: %s\n", warning)
-			}
-		}
-		return err
 	case "model":
 		if len(arguments) < 2 {
-			return errors.New("model requires status, list, install, select, or start")
+			return errors.New("model requires status, list, install, select, provider, or start")
 		}
 		switch arguments[1] {
 		case "status":
@@ -343,25 +289,6 @@ func runCLI(ctx context.Context, service *product.Service, arguments []string, i
 		default:
 			return errors.New("model requires status, list, install, select, provider, or start")
 		}
-	case "session":
-		if len(arguments) < 3 || len(arguments) > 4 {
-			return errors.New("session requires start or end, an ID, and optionally an agent")
-		}
-		status := "active"
-		if arguments[1] == "end" {
-			status = "ended"
-		} else if arguments[1] != "start" {
-			return errors.New("session requires start or end")
-		}
-		agent := "unknown"
-		if len(arguments) == 4 {
-			agent = arguments[3]
-		}
-		if err := service.SaveSession(ctx, arguments[2], agent, status); err != nil {
-			return err
-		}
-		_, err := fmt.Fprintln(output, status)
-		return err
 	case "version":
 		_, err := fmt.Fprintln(output, service.Status().Version)
 		return err
@@ -386,14 +313,14 @@ func runModelProviderCommand(ctx context.Context, service *product.Service, argu
 		return writeJSON(output, result, err)
 	}
 	if len(arguments) < 2 || arguments[0] != "configure" {
-		return errors.New("model provider requires status, configure , or clear-key")
+		return errors.New("model provider requires status, configure, or clear-key")
 	}
 	provider := arguments[1]
 	flags := flag.NewFlagSet("model provider configure", flag.ContinueOnError)
 	flags.SetOutput(output)
 	endpoint := flags.String("url", "", "OpenAI-compatible base URL")
 	apiKeyStdin := flags.Bool("api-key-stdin", false, "read the API key from stdin")
-	if err := flags.Parse(arguments[2:]); err != nil {
+	if err := parseFlags(flags, arguments[2:]); err != nil {
 		return err
 	}
 	if flags.NArg() != 0 {
@@ -441,13 +368,40 @@ func readMemoryBatch(input io.Reader, path string) ([]memory.BatchChange, error)
 	return changes, nil
 }
 
-type stringList []string
-
-func (s *stringList) String() string { return strings.Join(*s, ",") }
-
-func (s *stringList) Set(value string) error {
-	*s = append(*s, value)
-	return nil
+// parseFlags allows flags to appear before or after positional arguments while
+// preserving standard `--` termination.
+func parseFlags(fs *flag.FlagSet, arguments []string) error {
+	var flagsOnly, positional []string
+	for index := 0; index < len(arguments); index++ {
+		arg := arguments[index]
+		if arg == "--" {
+			positional = append(positional, arguments[index+1:]...)
+			break
+		}
+		if !strings.HasPrefix(arg, "-") || arg == "-" {
+			positional = append(positional, arg)
+			continue
+		}
+		flagsOnly = append(flagsOnly, arg)
+		if strings.Contains(arg, "=") {
+			continue
+		}
+		name := strings.TrimLeft(arg, "-")
+		defined := fs.Lookup(name)
+		if defined == nil {
+			continue
+		}
+		if boolFlag, ok := defined.Value.(interface{ IsBoolFlag() bool }); ok && boolFlag.IsBoolFlag() {
+			continue
+		}
+		if index+1 < len(arguments) {
+			index++
+			flagsOnly = append(flagsOnly, arguments[index])
+		}
+	}
+	reordered := append(flagsOnly, "--")
+	reordered = append(reordered, positional...)
+	return fs.Parse(reordered)
 }
 
 func writeJSON(output io.Writer, value any, err error) error {
