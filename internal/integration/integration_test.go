@@ -1,7 +1,6 @@
 package integration
 
 import (
-	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
@@ -27,16 +26,11 @@ func TestInstallAndUninstall(t *testing.T) {
 		t.Fatalf("install: %q %v", action, err)
 	}
 	content, _ := os.ReadFile(path)
-	if strings.Count(string(content), startMarker) != 1 || !strings.Contains(string(content), "# Existing") || !strings.Contains(string(content), "graph hints") || strings.Contains(string(content), "explore on") {
+	if strings.Count(string(content), startMarker) != 1 || !strings.Contains(string(content), "# Existing") || !strings.Contains(string(content), "purpory query") || strings.Contains(string(content), "Preflight") || strings.Contains(string(content), "explore on") {
 		t.Fatalf("unexpected content: %s", content)
 	}
-	hooksContent, err := os.ReadFile(filepath.Join(directory, "hooks.json"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	var settings map[string]any
-	if err := json.Unmarshal(hooksContent, &settings); err != nil || !strings.Contains(string(hooksContent), "UserPromptSubmit") || !strings.Contains(string(hooksContent), "SessionEnd") {
-		t.Fatalf("hooks not installed: %s, %v", hooksContent, err)
+	if _, err := os.Stat(filepath.Join(directory, "hooks.json")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("unexpected hooks.json created: %v", err)
 	}
 	skillPath := filepath.Join(directory, "skills", skillName, "SKILL.md")
 	skill, err := os.ReadFile(skillPath)
@@ -55,10 +49,6 @@ func TestInstallAndUninstall(t *testing.T) {
 	}
 	if action, err := Uninstall("codex"); err != nil || action != "uninstalled" {
 		t.Fatalf("uninstall: %q %v", action, err)
-	}
-	hooksContent, _ = os.ReadFile(filepath.Join(directory, "hooks.json"))
-	if strings.Contains(string(hooksContent), "preflight codex") || strings.Contains(string(hooksContent), "session-end codex") {
-		t.Fatalf("hooks not removed: %s", hooksContent)
 	}
 	if _, err := os.Stat(skillPath); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("curation skill was not removed: %v", err)

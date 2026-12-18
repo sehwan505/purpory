@@ -69,9 +69,8 @@ purpory setup --agent codex .
 ```
 
 Use `--agent claude` for Claude Code. Setup registers and indexes the project,
-then installs the selected Agent's preflight and session-end hooks. No model is
-required for the first run. Codex asks you to review the installed hooks once
-with `/hooks`.
+then installs the selected Agent's guidance and curation skill. No model is
+required for the first run.
 
 Source installation requires Go 1.25+, Node 22+, and Wails v2.13.0:
 
@@ -134,9 +133,8 @@ rollbackable; invoke it with `checkpoint` or `rollback` to resolve the pending
 baseline.
 
 Register a Project once with `project add` before using project-scoped commands.
-Ordinary CLI commands and agent hooks resolve the working directory against
-registered Projects and never create one implicitly. Hooks silently do nothing
-outside a registered Project.
+Ordinary CLI commands resolve the working directory against registered Projects
+and never create one implicitly.
 `project resolve` performs that lookup through a read-only database connection.
 `--expect-project` verifies automatic resolution before `knowledge`, `remember`,
 `query`, or `explain`; it cannot be combined with `--project` or
@@ -146,12 +144,11 @@ becomes available again if the same ID is registered later.
 
 The integration commands run without a registered Project and install once in
 the user's global Codex or Claude configuration. They preserve existing agent
-configuration while installing prompt and session-end hooks. Session-end hooks
-only mark Sessions as ended. Memories and durable links change through explicit
+configuration while installing Purpory guidance and the `purpory-curate` skill.
+Memories and durable links change through explicit
 writes. Git repositories are observed as one
 Resource with all local worktrees represented as Views; indexing honors Git's
 standard ignore rules. Non-Git folders use the same workspace model.
-Codex requires reviewing the installed user hook once with `/hooks`.
 
 `purpory update` discovers all local Materials, fingerprints them, extracts only
 new or changed inputs, resolves project-wide relationships, and publishes the

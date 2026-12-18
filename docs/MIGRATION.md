@@ -9,7 +9,7 @@ Reference implementation: `../purpory-python` at upstream `main`.
 - working-directory project selection and the Project → Resource → View → Session
   model, with Projects created only through explicit registration
 - SQLite persistence, audit history, domain-neutral Material ingestion,
-  structural knowledge extraction, Codex and Claude hook installation, and
+  structural knowledge extraction, Codex and Claude guidance installation, and
   optional Ollama and OpenAI-compatible embeddings
 - the existing React dashboard's useful workflows, redesigned as a native-feeling
   Wails application

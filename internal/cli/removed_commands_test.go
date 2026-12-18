@@ -17,6 +17,8 @@ func TestRemovedModelDecisionCommandsHaveNoAliases(t *testing.T) {
 		{"model", "select", "reconcile", "old-model"},
 		{"model", "install", "old-model", "reconcile"},
 		{"model", "provider", "login", "openai-codex"},
+		{"preflight", "codex"},
+		{"session-end", "codex"},
 		{"session-end", "hermes", "--defer"},
 		{"prepare", "--retain-input", "database"},
 	} {

@@ -58,12 +58,7 @@ func runSetupCommand(ctx context.Context, config launch.Config, arguments []stri
 	if *jsonOutput {
 		return writeJSON(output, map[string]any{"project": registered, "update": updated, "agent": *agent, "integration": integrationResult}, nil)
 	}
-	if _, err := fmt.Fprintf(output, "Purpory is ready.\nProject: %s (%s)\nIndexed: %d materials, %d knowledge items\nAgent: %s (%s)\nNext: ask the agent a project question; Purpory will offer up to three context paths.\n", registered.Name, registered.Root, updated.MaterialCount, updated.EntityCount, *agent, integrationResult); err != nil {
-		return err
-	}
-	if *agent == "codex" {
-		_, err = fmt.Fprintln(output, "Codex: review the installed hooks once with /hooks.")
-	}
+	_, err = fmt.Fprintf(output, "Purpory is ready.\nProject: %s (%s)\nIndexed: %d materials, %d knowledge items\nAgent: %s (%s)\nNext: run `purpory query \"<question>\"` to find project context.\n", registered.Name, registered.Root, updated.MaterialCount, updated.EntityCount, *agent, integrationResult)
 	return err
 }
 

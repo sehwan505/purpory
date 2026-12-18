@@ -39,7 +39,7 @@ writer. Retired durable edges remain auditable but are excluded from the active
 projection. Query-time planning remains outside this canonical graph.
 
 Workspace topology is operational state and never becomes canonical graph
-nodes. Session-end hooks record status without inspecting transcripts.
+nodes. Sessions record status without inspecting transcripts.
 
 ## Retrieval
 
@@ -53,7 +53,7 @@ weight, reverse containment is stronger than forward containment, and other
 typed relations use a neutral default. Dot-separated durable keys remain a
 query-time navigation hierarchy rather than synthetic graph edges.
 
-Preflight renders at most three active, content-bearing, unopened nodes in Typed
+`prepare` renders at most three active, content-bearing, unopened nodes in Typed
 PPR order. Opened nodes remain in the personalization distribution so their
 neighbors inherit relevance, but they are not suggested again. The agent loads
 one or more nodes with `explain`, browses a branch with `query`, or connects paths

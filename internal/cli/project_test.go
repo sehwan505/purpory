@@ -11,7 +11,6 @@ import (
 
 	product "github.com/sehwan505/purpory/internal/app"
 	"github.com/sehwan505/purpory/internal/project"
-	"github.com/sehwan505/purpory/internal/store"
 )
 
 func TestVersionDoesNotRequireRegisteredProject(t *testing.T) {
@@ -111,10 +110,11 @@ func TestIntegrationDoesNotRequireRegisteredProject(t *testing.T) {
 	if code != 0 || strings.TrimSpace(output.String()) != "installed" {
 		t.Fatalf("integration install failed: stdout=%q stderr=%q", output.String(), errorOutput.String())
 	}
-	for _, name := range []string{"AGENTS.md", "hooks.json"} {
-		if _, err := os.Stat(filepath.Join(directory, name)); err != nil {
-			t.Fatalf("global %s missing: %v", name, err)
-		}
+	if _, err := os.Stat(filepath.Join(directory, "AGENTS.md")); err != nil {
+		t.Fatalf("global AGENTS.md missing: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(directory, "hooks.json")); !os.IsNotExist(err) {
+		t.Fatalf("unexpected hooks.json created: %v", err)
 	}
 }
 
@@ -140,61 +140,4 @@ func TestSetupMakesProjectAndAgentReady(t *testing.T) {
 		t.Fatalf("setup did not make project searchable: %#v %v", result, err)
 	}
 	t.Log("onboarding delivery: 1 setup command replaces project add + update + integration install")
-}
-
-func TestUnregisteredAgentHookIsNoOp(t *testing.T) {
-	root := t.TempDir()
-	database := filepath.Join(t.TempDir(), "purpory.db")
-	payload, _ := json.Marshal(map[string]string{
-		"hook_event_name": "UserPromptSubmit", "prompt": "context", "session_id": "one", "cwd": root,
-	})
-	var output, errorOutput bytes.Buffer
-	if code := Run([]string{"--root", root, "--db", database, "preflight", "codex"}, bytes.NewReader(payload), &output, &errorOutput); code != 0 {
-		t.Fatalf("unregistered hook failed: %s", errorOutput.String())
-	}
-	if output.Len() != 0 || errorOutput.Len() != 0 {
-		t.Fatalf("unregistered hook was not silent: stdout=%q stderr=%q", output.String(), errorOutput.String())
-	}
-	databaseStore, err := store.Open(context.Background(), database)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer databaseStore.Close()
-	observations, err := databaseStore.Observations(context.Background())
-	resolvedRoot, resolveErr := filepath.EvalSymlinks(root)
-	if err != nil || resolveErr != nil || len(observations) != 1 || observations[0].Resource.Views[0].Root != resolvedRoot {
-		t.Fatalf("hook observation missing: %#v %v", observations, err)
-	}
-	if projects, err := databaseStore.Projects(context.Background()); err != nil || len(projects) != 0 {
-		t.Fatalf("hook created a project: %#v %v", projects, err)
-	}
-}
-
-func TestAgentHookUsesPayloadWorkingDirectory(t *testing.T) {
-	firstRoot := t.TempDir()
-	secondRoot := t.TempDir()
-	database := filepath.Join(t.TempDir(), "purpory.db")
-	for id, root := range map[string]string{"first": firstRoot, "second": secondRoot} {
-		if _, err := product.RegisterProject(context.Background(), root, database, id, ""); err != nil {
-			t.Fatal(err)
-		}
-	}
-	payload, _ := json.Marshal(map[string]string{
-		"hook_event_name": "SessionEnd", "prompt": "hello", "session_id": "one", "cwd": secondRoot,
-	})
-	var output, errorOutput bytes.Buffer
-	if code := Run([]string{"--root", firstRoot, "--db", database, "session-end", "codex"}, bytes.NewReader(payload), &output, &errorOutput); code != 0 {
-		t.Fatalf("hook failed: %s", errorOutput.String())
-	}
-	for root, want := range map[string]int{firstRoot: 0, secondRoot: 1} {
-		service, err := product.Open(context.Background(), root, database, "")
-		if err != nil {
-			t.Fatal(err)
-		}
-		workspace, err := service.Workspace(context.Background())
-		service.Close()
-		if err != nil || len(workspace.Resources[0].Views[0].Sessions) != want {
-			t.Fatalf("decisions for %s = %d, want %d: %v", root, len(workspace.Resources[0].Views[0].Sessions), want, err)
-		}
-	}
 }

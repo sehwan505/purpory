@@ -17,7 +17,7 @@ import (
 	contextprepare "github.com/sehwan505/purpory/internal/prepare"
 )
 
-const usage = "usage: purpory [--root PATH] [--db PATH] [--project ID] [--expect-project ID] <setup|project|remember|review|prepare|query|explain|path|explore|embed|update|maintenance|model|integration|preflight|session-end|session|version>"
+const usage = "usage: purpory [--root PATH] [--db PATH] [--project ID] [--expect-project ID] <setup|project|remember|review|prepare|query|explain|path|explore|embed|update|maintenance|model|integration|session|version>"
 
 func runCLI(ctx context.Context, service *product.Service, arguments []string, input io.Reader, output io.Writer) error {
 	if len(arguments) == 0 {
@@ -343,16 +343,6 @@ func runCLI(ctx context.Context, service *product.Service, arguments []string, i
 		default:
 			return errors.New("model requires status, list, install, select, provider, or start")
 		}
-	case "preflight":
-		if len(arguments) != 2 {
-			return errors.New("preflight requires codex, claude, or hermes")
-		}
-		return runPreflight(ctx, service, arguments[1], input, output)
-	case "session-end":
-		if len(arguments) != 2 {
-			return errors.New("session-end requires codex, claude, or hermes")
-		}
-		return runSessionEnd(ctx, service, arguments[1], input)
 	case "session":
 		if len(arguments) < 3 || len(arguments) > 4 {
 			return errors.New("session requires start or end, an ID, and optionally an agent")

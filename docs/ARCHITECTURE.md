@@ -16,7 +16,7 @@ Intent ── durable link ──▶ Material / Knowledge
 ## Packages
 
 - `cmd/purpory`: standalone CLI entry point.
-- `internal/cli`: commands, preflight, and Session status hooks.
+- `internal/cli`: commands and CLI output formatting.
 - `internal/app`: shared orchestration and delivery DTOs.
 - `internal/project`: domain-neutral Project, Resource, View, and Session models;
   local folders and Git are observation adapters.
@@ -27,7 +27,7 @@ Intent ── durable link ──▶ Material / Knowledge
 - `internal/prepare`: request validation, hint contracts, and rendering.
 - `internal/ollama`, `openai`: embedding providers; Ollama also owns local
   model discovery, installation, and startup.
-- `internal/integration`: Codex and Claude instructions and lifecycle hooks.
+- `internal/integration`: Codex and Claude instructions and curation skill.
 - `frontend`: React UI backed by generated Wails bindings.
 
 Dependencies point inward. Provider, transport, filesystem, and SQLite details
@@ -43,7 +43,7 @@ Projects produce an ambiguity error.
 
 Resources describe observed workspaces; Views describe local folders/worktrees.
 Git emits one Resource with all local worktrees as Views. Ordinary folders use
-the same model. Unassigned hooks retain path-only observations, never prompts,
+the same model. Unassigned observations retain path-only metadata, never prompts,
 transcripts, or Sessions. Sessions attach only after assignment.
 
 The desktop reads committed state on open/focus and writes only after explicit
@@ -51,9 +51,9 @@ actions. Every page uses one Project scope. A Project can be opened while its
 local root is unavailable. Default Project/View selection uses total ordering
 including stable IDs.
 
-Session-end hooks record status only. Purpory does not read transcripts, run
-background inference, or start a worker. Explicit memory writes and the invoked
-`purpory-curate` session are the only durable mutation paths.
+Purpory does not read transcripts, run background inference, or start a worker.
+Explicit memory writes and the invoked `purpory-curate` session are the only
+durable mutation paths.
 
 ## Knowledge and durable memory
 
@@ -90,7 +90,7 @@ is an explicit input; opening evidence changes subsequent retrieval.
 oversized retrieval queries, and no matching evidence return `skip`.
 There are no generated questions or model-decision records.
 
-Preflight returns at most three content-bearing, unopened signposts within a
+`prepare` returns at most three content-bearing, unopened signposts within a
 token budget. CLI query returns five content-free candidates by default.
 Explain loads selected evidence only; path connects candidates without loading
 content. JSON preserves the same progressive boundary. Navigation events are

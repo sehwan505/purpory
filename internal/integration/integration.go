@@ -3,7 +3,6 @@ package integration
 
 import (
 	_ "embed"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -18,7 +17,6 @@ const (
 	skillName               = "purpory-curate"
 	previousSkillName       = "purpory-explore"
 	section                 = startMarker + "\n## Purpory\n\n" +
-		"- Preflight provides graph hints, not source content. Inspect only relevant node IDs.\n" +
 		"- Before answering codebase questions, run `purpory query \"<question>\"`; it returns at most five content-free candidates.\n" +
 		"- Load only selected evidence with `purpory explain \"<path or node ID>\"`; use `purpory path \"<A>\" \"<B>\"` for relationships.\n" +
 		"- After modifying code, run `purpory update`.\n" + endMarker
@@ -50,15 +48,11 @@ func Install(agent string) (string, error) {
 			return "", err
 		}
 	}
-	hooksChanged, err := configureHooks(directory, agent, true)
-	if err != nil {
-		return "", err
-	}
 	skillChanged, err := configureSkill(directory, agent, true)
 	if err != nil {
 		return "", err
 	}
-	if changed || hooksChanged || skillChanged {
+	if changed || skillChanged {
 		return "installed", nil
 	}
 	return "unchanged", nil
@@ -90,15 +84,11 @@ func Uninstall(agent string) (string, error) {
 			return "", err
 		}
 	}
-	hooksChanged, err := configureHooks(directory, agent, false)
-	if err != nil {
-		return "", err
-	}
 	skillChanged, err := configureSkill(directory, agent, false)
 	if err != nil {
 		return "", err
 	}
-	if changed || hooksChanged || skillChanged {
+	if changed || skillChanged {
 		return "uninstalled", nil
 	}
 	return "unchanged", nil
@@ -184,104 +174,6 @@ func removeSkill(root string) (bool, error) {
 	_ = os.Remove(filepath.Join(root, "agents"))
 	_ = os.Remove(root)
 	return changed, nil
-}
-
-func configureHooks(directory, agent string, install bool) (bool, error) {
-	path, err := hooksFile(directory, agent)
-	if err != nil {
-		return false, err
-	}
-	content, mode, err := read(path)
-	if err != nil {
-		return false, err
-	}
-	if !install && strings.TrimSpace(content) == "" {
-		return false, nil
-	}
-	settings := map[string]any{}
-	if strings.TrimSpace(content) != "" {
-		if err := json.Unmarshal([]byte(content), &settings); err != nil {
-			return false, fmt.Errorf("configure integration: parse %s: %w", path, err)
-		}
-	}
-	hooks, _ := settings["hooks"].(map[string]any)
-	if hooks == nil {
-		hooks = map[string]any{}
-		settings["hooks"] = hooks
-	}
-	removeHooks(hooks)
-	if install {
-		executable, err := os.Executable()
-		if err != nil {
-			return false, fmt.Errorf("configure integration: executable: %w", err)
-		}
-		command := executable
-		if strings.ContainsAny(command, " \t") {
-			command = `"` + command + `"`
-		}
-		addHook(hooks, "UserPromptSubmit", command+" preflight "+agent, "Purpory is preparing context")
-		addHook(hooks, "SessionEnd", command+" session-end "+agent, "Purpory is closing the session")
-	}
-	if len(hooks) == 0 {
-		delete(settings, "hooks")
-	}
-	encoded, err := json.MarshalIndent(settings, "", "  ")
-	if err != nil {
-		return false, fmt.Errorf("configure integration: encode hooks: %w", err)
-	}
-	updated := string(encoded) + "\n"
-	if updated == content {
-		return false, nil
-	}
-	if err := atomicWrite(path, updated, mode); err != nil {
-		return false, err
-	}
-	return true, nil
-}
-
-func hooksFile(directory, agent string) (string, error) {
-	switch strings.ToLower(strings.TrimSpace(agent)) {
-	case "codex":
-		return filepath.Join(directory, "hooks.json"), nil
-	case "claude":
-		return filepath.Join(directory, "settings.json"), nil
-	default:
-		return "", errors.New("configure integration: agent must be codex or claude")
-	}
-}
-
-func addHook(hooks map[string]any, event, command, status string) {
-	entry := map[string]any{"hooks": []any{map[string]any{
-		"type": "command", "command": command, "commandWindows": command, "timeout": float64(30), "statusMessage": status,
-	}}}
-	entries, _ := hooks[event].([]any)
-	hooks[event] = append(entries, entry)
-}
-
-func removeHooks(hooks map[string]any) bool {
-	changed := false
-	for event, raw := range hooks {
-		entries, ok := raw.([]any)
-		if !ok {
-			continue
-		}
-		retained := entries[:0]
-		for _, entry := range entries {
-			encoded, _ := json.Marshal(entry)
-			text := strings.ToLower(string(encoded))
-			if strings.Contains(text, "preflight codex") || strings.Contains(text, "preflight claude") || strings.Contains(text, "session-end codex") || strings.Contains(text, "session-end claude") {
-				changed = true
-				continue
-			}
-			retained = append(retained, entry)
-		}
-		if len(retained) == 0 {
-			delete(hooks, event)
-		} else {
-			hooks[event] = retained
-		}
-	}
-	return changed
 }
 
 func read(path string) (string, os.FileMode, error) {
