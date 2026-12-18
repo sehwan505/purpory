@@ -361,10 +361,12 @@ func TestTrustPinBriefAndQueryFilterCLI(t *testing.T) {
 		t.Fatalf("pinned/verified tags missing in get output: %q", output.String())
 	}
 
-	// Overwrite, unpin, delete without --force must fail with clear guidance.
+	// Overwrite, unpin, draft downgrade, and delete without --force must fail with clear guidance.
 	for _, args := range [][]string{
 		{"remember", "thesis.core", "--kind", "decision", "--value", "Changed"},
 		{"remember", "thesis.core", "--unpin"},
+		{"remember", "thesis.core", "--draft"},
+		{"remember", "thesis.core", "--kind", "decision", "--value", "Maintain strong free cash flow.", "--draft"},
 		{"remember", "--delete", "thesis.core"},
 	} {
 		output.Reset()
@@ -372,6 +374,27 @@ func TestTrustPinBriefAndQueryFilterCLI(t *testing.T) {
 		if err == nil || !strings.Contains(err.Error(), "--force") {
 			t.Fatalf("expected --force error for %v, got %v", args, err)
 		}
+	}
+
+	// Explicit empty --value "" or --source "" with --pin must return validation error.
+	for _, args := range [][]string{
+		{"remember", "thesis.core", "--value", "", "--pin"},
+		{"remember", "thesis.core", "--source", "   ", "--pin"},
+	} {
+		output.Reset()
+		if err := runCLI(ctx, service, args, bytes.NewReader(nil), &output); err == nil {
+			t.Fatalf("explicit empty value/source accepted for %v", args)
+		}
+	}
+
+	// Forced --draft demotion succeeds on pinned + verified memory.
+	output.Reset()
+	if err := runCLI(ctx, service, []string{"remember", "thesis.core", "--draft", "--force"}, bytes.NewReader(nil), &output); err != nil {
+		t.Fatalf("forced --draft failed: %v", err)
+	}
+	output.Reset()
+	if err := runCLI(ctx, service, []string{"get", "thesis.core"}, bytes.NewReader(nil), &output); err != nil || !strings.Contains(output.String(), "[draft]") {
+		t.Fatalf("forced --draft did not transition status: %q %v", output.String(), err)
 	}
 
 	// Overwrite WITH --force and --verified succeeds.

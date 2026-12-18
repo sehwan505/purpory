@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"strings"
 
 	"github.com/sehwan505/purpory/internal/graph"
 	"github.com/sehwan505/purpory/internal/memory"
@@ -71,13 +72,29 @@ func (s *Store) ConfirmMemory(ctx context.Context, projectID, key string) (bool,
 	if err != nil {
 		return false, err
 	}
-	result, err := s.db.ExecContext(ctx, `UPDATE memories SET status = ?, updated_at = unixepoch() WHERE project_id = ? AND key = ?`, memory.StatusVerified, projectID, key)
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return false, fmt.Errorf("confirm memory: begin: %w", err)
+	}
+	defer tx.Rollback()
+	nextSeq, err := nextUpdatedSeq(ctx, tx, projectID)
+	if err != nil {
+		return false, err
+	}
+	result, err := tx.ExecContext(ctx, `
+		UPDATE memories
+		SET status = ?, updated_at = unixepoch(), updated_seq = ?
+		WHERE project_id = ? AND key = ?
+	`, memory.StatusVerified, nextSeq, projectID, key)
 	if err != nil {
 		return false, fmt.Errorf("confirm memory: %w", err)
 	}
 	changed, err := result.RowsAffected()
 	if err != nil {
 		return false, fmt.Errorf("confirm memory: result: %w", err)
+	}
+	if err := tx.Commit(); err != nil {
+		return false, fmt.Errorf("confirm memory: commit: %w", err)
 	}
 	return changed > 0, nil
 }
@@ -99,7 +116,9 @@ func (s *Store) PreviewMemoryBatchWithForce(ctx context.Context, projectID strin
 		if change.Kind == "" {
 			change.Kind = memory.Note
 		}
-		status, err := memory.ValidateStatus(change.Status)
+		trimmedStatus := strings.TrimSpace(string(change.Status))
+		statusSet := trimmedStatus != ""
+		status, err := memory.ValidateStatus(memory.Status(trimmedStatus))
 		if err != nil {
 			return memory.BatchResult{}, err
 		}
@@ -128,7 +147,7 @@ func (s *Store) PreviewMemoryBatchWithForce(ctx context.Context, projectID strin
 			hash := current[index].Hash
 			currentHash = &hash
 			action = "updated"
-			if hash == entry.Hash {
+			if hash == entry.Hash && (!statusSet || current[index].Status == status) {
 				action = "unchanged"
 			}
 		}
@@ -188,7 +207,7 @@ func (s *Store) saveMemoryBatch(ctx context.Context, projectID string, entries [
 	results := make([]SaveResult, len(entries))
 	for index, entry := range entries {
 		opts := SaveOptions{Force: force}
-		if changes[index].Status != "" {
+		if strings.TrimSpace(string(changes[index].Status)) != "" {
 			opts.StatusSet = true
 			opts.Status = entry.Status
 		}

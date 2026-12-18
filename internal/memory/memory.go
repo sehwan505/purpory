@@ -46,16 +46,17 @@ func (k Kind) NodeKind() string {
 var keyPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]*(\.[A-Za-z0-9][A-Za-z0-9_-]*)*$`)
 
 type Memory struct {
-	ProjectID string  `json:"projectId"`
-	Key       string  `json:"key"`
-	Kind      Kind    `json:"kind"`
-	Value     *string `json:"value,omitempty"`
-	Source    *string `json:"source,omitempty"`
-	Pinned    bool    `json:"pinned"`
-	Status    Status  `json:"status"`
-	Hash      string  `json:"hash"`
-	CreatedAt string  `json:"createdAt"`
-	UpdatedAt string  `json:"updatedAt"`
+	ProjectID  string  `json:"projectId"`
+	Key        string  `json:"key"`
+	Kind       Kind    `json:"kind"`
+	Value      *string `json:"value,omitempty"`
+	Source     *string `json:"source,omitempty"`
+	Pinned     bool    `json:"pinned"`
+	Status     Status  `json:"status"`
+	Hash       string  `json:"hash"`
+	CreatedAt  string  `json:"createdAt"`
+	UpdatedAt  string  `json:"updatedAt"`
+	UpdatedSeq int64   `json:"-"`
 }
 
 type Version struct {

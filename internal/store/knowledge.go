@@ -9,6 +9,7 @@ import (
 
 	"github.com/sehwan505/purpory/internal/graph"
 	"github.com/sehwan505/purpory/internal/material"
+	"github.com/sehwan505/purpory/internal/memory"
 )
 
 func (s *Store) Materials(ctx context.Context, projectID string) ([]material.Material, error) {
@@ -253,11 +254,22 @@ func deleteSearchFTSNode(ctx context.Context, database databaseRunner, projectID
 	return nil
 }
 
+type FTSFilter struct {
+	Scope        string
+	Kind         memory.Kind
+	Prefix       string
+	VerifiedOnly bool
+}
+
 func (s *Store) SearchFTS(ctx context.Context, projectID, query string, limit int) ([]string, error) {
-	return s.SearchFTSScoped(ctx, projectID, query, limit, "all")
+	return s.SearchFTSFiltered(ctx, projectID, query, limit, FTSFilter{Scope: "all"})
 }
 
 func (s *Store) SearchFTSScoped(ctx context.Context, projectID, query string, limit int, scope string) ([]string, error) {
+	return s.SearchFTSFiltered(ctx, projectID, query, limit, FTSFilter{Scope: scope})
+}
+
+func (s *Store) SearchFTSFiltered(ctx context.Context, projectID, query string, limit int, filter FTSFilter) ([]string, error) {
 	terms := ftsTerms(query)
 	if len(terms) == 0 {
 		return nil, nil
@@ -265,11 +277,11 @@ func (s *Store) SearchFTSScoped(ctx context.Context, projectID, query string, li
 	if limit <= 0 {
 		limit = 20
 	}
-	ids, err := s.searchFTSMatch(ctx, projectID, strings.Join(terms, " AND "), limit, scope)
+	ids, err := s.searchFTSMatch(ctx, projectID, strings.Join(terms, " AND "), limit, filter)
 	if err != nil || len(terms) == 1 || len(ids) >= limit {
 		return ids, err
 	}
-	fallback, err := s.searchFTSMatch(ctx, projectID, strings.Join(terms, " OR "), limit, scope)
+	fallback, err := s.searchFTSMatch(ctx, projectID, strings.Join(terms, " OR "), limit, filter)
 	if err != nil {
 		return nil, err
 	}
@@ -289,22 +301,50 @@ func (s *Store) SearchFTSScoped(ctx context.Context, projectID, query string, li
 	return ids, nil
 }
 
-func (s *Store) searchFTSMatch(ctx context.Context, projectID, match string, limit int, scope string) ([]string, error) {
+func (s *Store) searchFTSMatch(ctx context.Context, projectID, match string, limit int, filter FTSFilter) ([]string, error) {
+	prefix := strings.TrimSuffix(strings.TrimSpace(filter.Prefix), ".")
+	memoryFiltered := filter.Kind != "" || prefix != "" || filter.VerifiedOnly
+	scope := strings.TrimSpace(filter.Scope)
+	if scope == "" {
+		scope = "all"
+	}
+	if scope == "ingested" && memoryFiltered {
+		return nil, nil
+	}
+	if scope == "all" && memoryFiltered {
+		scope = "memory"
+	}
+
 	var (
 		queryText string
 		args      []any
 	)
 	switch scope {
 	case "memory":
-		queryText = `
+		var b strings.Builder
+		b.WriteString(`
 			SELECT search_fts.node_id
 			FROM search_fts
 			JOIN nodes n ON n.project_id = search_fts.project_id AND n.id = search_fts.node_id
+			JOIN memories m ON m.project_id = n.project_id AND m.key = n.ref
 			WHERE search_fts.project_id = ? AND n.owner = 'durable' AND search_fts MATCH ?
-			ORDER BY bm25(search_fts), search_fts.node_id
-			LIMIT ?
-		`
-		args = []any{projectID, match, limit}
+		`)
+		args = []any{projectID, match}
+		if filter.Kind != "" {
+			b.WriteString(" AND m.kind = ?")
+			args = append(args, filter.Kind)
+		}
+		if prefix != "" {
+			b.WriteString(" AND (m.key = ? OR m.key LIKE ? ESCAPE '\\')")
+			args = append(args, prefix, escapeLike(prefix)+".%")
+		}
+		if filter.VerifiedOnly {
+			b.WriteString(" AND m.status = ?")
+			args = append(args, memory.StatusVerified)
+		}
+		b.WriteString(" ORDER BY bm25(search_fts), search_fts.node_id LIMIT ?")
+		args = append(args, limit)
+		queryText = b.String()
 	case "ingested":
 		queryText = `
 			SELECT search_fts.node_id

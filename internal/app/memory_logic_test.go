@@ -2,11 +2,11 @@ package app
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/sehwan505/purpory/internal/memory"
 )
@@ -56,8 +56,7 @@ func TestUniversalLogicalRelationsInGetAndQuery(t *testing.T) {
 		t.Fatalf("unexpected stale dependency before update: %#v", beforeGet)
 	}
 
-	// Advance prerequisite timestamp strictly past thesis.target.
-	time.Sleep(1100 * time.Millisecond)
+	// Same-second update (no sleep) must immediately bump updated_seq past thesis.target.
 	updatedBase := "Interest rates dropped to 4.25 percent."
 	if _, err := service.RememberWithOptions(ctx, "macro.rates", memory.Note, &updatedBase, nil, RememberOptions{Verified: true}); err != nil {
 		t.Fatal(err)
@@ -282,5 +281,148 @@ func TestRememberSimilarKeysHint(t *testing.T) {
 	}
 	if len(third.SimilarKeys) != 0 {
 		t.Fatalf("unrelated memory got noisy similarKeys: %#v", third.SimilarKeys)
+	}
+
+	// Cross-prefix pure FTS match must receive rank=0 after skipping self and still surface.
+	f1 := "SQLite write ahead log checkpoint durability interval."
+	f2 := "SQLite write ahead log checkpoint durability interval."
+	if _, err := service.Remember(ctx, "storage.wal", memory.Note, &f1, nil); err != nil {
+		t.Fatal(err)
+	}
+	cross, err := service.Remember(ctx, "ops.checkpoint", memory.Note, &f2, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(cross.SimilarKeys) == 0 || cross.SimilarKeys[0] != "storage.wal" {
+		t.Fatalf("cross-prefix FTS match missed after self skip: %#v", cross.SimilarKeys)
+	}
+}
+
+func TestQueryPreFiltersBeforeSeedTruncationAndFiltersPaths(t *testing.T) {
+	ctx := context.Background()
+	service := openTestService(t, filepath.Join(t.TempDir(), "prefilter.db"), "demo")
+
+	docsDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(docsDir, "liquidity.md"), []byte("# Liquidity\nLiquidity ingested reference guide.\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := service.Ingest(ctx, docsDir); err != nil {
+		t.Fatal(err)
+	}
+
+	// Create 25 draft notes with repeated matching terms so naive post-filtering would drop the verified decision.
+	for i := 1; i <= 25; i++ {
+		val := fmt.Sprintf("liquidity liquidity liquidity draft note %02d", i)
+		if _, err := service.Remember(ctx, fmt.Sprintf("topic.draft-%02d", i), memory.Note, &val, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	verifiedVal := "Target liquidity reserve decision."
+	if _, err := service.RememberWithOptions(ctx, "topic.verified", memory.Decision, &verifiedVal, nil, RememberOptions{Verified: true}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Pre-filtering by --verified-only must find topic.verified without truncation and keep draft paths out of Paths.
+	verifiedRes, err := service.QueryWithOptions(ctx, "liquidity", QueryOptions{
+		Limit:        5,
+		Scope:        "memory",
+		VerifiedOnly: true,
+	})
+	if err != nil || len(verifiedRes.Matches) != 1 || verifiedRes.Matches[0].Key != "topic.verified" {
+		t.Fatalf("verified-only query dropped target under draft noise: %#v %v", verifiedRes.Matches, err)
+	}
+
+	// Querying "topic" with --verified-only must only expose topic.verified in Paths (no draft leakage).
+	pathRes, err := service.QueryWithOptions(ctx, "topic", QueryOptions{
+		Limit:        10,
+		VerifiedOnly: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range pathRes.Paths {
+		if strings.Contains(p, "draft") {
+			t.Fatalf("draft path leaked into --verified-only Paths: %#v", pathRes.Paths)
+		}
+	}
+	if len(pathRes.Paths) != 1 || pathRes.Paths[0] != "topic.verified" {
+		t.Fatalf("unexpected verified-only Paths: %#v", pathRes.Paths)
+	}
+
+	// Querying "topic" with --scope ingested must not leak durable memory paths.
+	ingestedRes, err := service.QueryWithOptions(ctx, "topic", QueryOptions{
+		Limit: 10,
+		Scope: "ingested",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(ingestedRes.Paths) != 0 {
+		t.Fatalf("durable memory paths leaked into --scope ingested: %#v", ingestedRes.Paths)
+	}
+}
+
+func TestSupersedesExistenceAndDraftReplacementProtection(t *testing.T) {
+	ctx := context.Background()
+	service := openTestService(t, filepath.Join(t.TempDir(), "supersedes-guard.db"), "demo")
+
+	// Unit-verify dangling supersedes link is ignored by analyzeMemoryLogic.
+	baseMem := memory.Memory{Key: "a.one", Kind: memory.Decision, Status: memory.StatusVerified}
+	dangling := analyzeMemoryLogic(baseMem, []memory.Link{{FromKey: "ghost.key", ToKey: "a.one", Relation: memory.RelationSupersedes}}, false, func(string) (memory.Memory, bool) {
+		return memory.Memory{}, false
+	})
+	if len(dangling.SupersededBy) != 0 || dangling.SupersededForRanking {
+		t.Fatalf("dangling supersedes link was not ignored: %#v", dangling)
+	}
+
+	v1 := "Core settlement policy requires dual approval."
+	v2 := "Draft settlement policy proposal with single approval."
+	if _, err := service.RememberWithOptions(ctx, "policy.v1", memory.Decision, &v1, nil, RememberOptions{Verified: true, Pin: true}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := service.RememberWithOptions(ctx, "policy.v2", memory.Decision, &v2, nil, RememberOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := service.Link(ctx, "policy.v2", "policy.v1", memory.RelationSupersedes); err != nil {
+		t.Fatal(err)
+	}
+
+	// Normal query: verified pinned policy.v1 is NOT demoted by draft policy.v2 (retains pinned boost, outranks draft),
+	// while still showing policy.v2 in SupersededBy metadata.
+	normalRes, err := service.Query(ctx, "settlement policy approval", 5)
+	if err != nil || len(normalRes.Matches) < 2 {
+		t.Fatalf("normal query failed: %#v %v", normalRes, err)
+	}
+	if normalRes.Matches[0].Key != "policy.v1" {
+		t.Fatalf("draft replacement demoted verified pinned memory: got %q first", normalRes.Matches[0].Key)
+	}
+	if len(normalRes.Matches[0].SupersededBy) != 1 || normalRes.Matches[0].SupersededBy[0] != "policy.v2" {
+		t.Fatalf("expected draft replacement metadata on normal query: %#v", normalRes.Matches[0].SupersededBy)
+	}
+	for _, sig := range normalRes.Matches[0].Signals {
+		if sig.Kind == "superseded" {
+			t.Fatalf("verified memory received superseded penalty from draft replacement: %#v", normalRes.Matches[0].Signals)
+		}
+	}
+
+	// --verified-only query: draft replacement is excluded from SupersededBy as well.
+	verifiedRes, err := service.QueryWithOptions(ctx, "settlement policy approval", QueryOptions{Limit: 5, VerifiedOnly: true})
+	if err != nil || len(verifiedRes.Matches) != 1 || verifiedRes.Matches[0].Key != "policy.v1" {
+		t.Fatalf("verified-only query failed: %#v %v", verifiedRes, err)
+	}
+	if len(verifiedRes.Matches[0].SupersededBy) != 0 {
+		t.Fatalf("draft replacement leaked into --verified-only SupersededBy: %#v", verifiedRes.Matches[0].SupersededBy)
+	}
+
+	// Once policy.v2 is verified, policy.v1 loses pinned boost, receives 0.15x penalty, and policy.v2 ranks first.
+	if ok, err := service.ConfirmMemory(ctx, "policy.v2"); err != nil || !ok {
+		t.Fatalf("confirm policy.v2 failed: %v %v", ok, err)
+	}
+	afterRes, err := service.QueryWithOptions(ctx, "settlement policy approval", QueryOptions{Limit: 5, VerifiedOnly: true})
+	if err != nil || len(afterRes.Matches) < 2 || afterRes.Matches[0].Key != "policy.v2" {
+		t.Fatalf("verified replacement did not rank first: %#v %v", afterRes.Matches, err)
+	}
+	if len(afterRes.Matches[1].SupersededBy) != 1 || afterRes.Matches[1].SupersededBy[0] != "policy.v2" {
+		t.Fatalf("verified supersededBy missing: %#v", afterRes.Matches[1])
 	}
 }

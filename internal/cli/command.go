@@ -47,10 +47,15 @@ func runCLI(ctx context.Context, service *product.Service, arguments []string, i
 		if err := parseFlags(flags, arguments[1:]); err != nil {
 			return err
 		}
-		kindSet := false
+		var kindSet, valueSet, sourceSet bool
 		flags.Visit(func(f *flag.Flag) {
-			if f.Name == "kind" {
+			switch f.Name {
+			case "kind":
 				kindSet = true
+			case "value":
+				valueSet = true
+			case "source":
+				sourceSet = true
 			}
 		})
 		if *pin && *unpin {
@@ -63,7 +68,7 @@ func runCLI(ctx context.Context, service *product.Service, arguments []string, i
 			return errors.New("remember --brief requires --list")
 		}
 		if *list {
-			if flags.NArg() != 0 || *value != "" || *source != "" || kindSet || *history || *deleteMemory || *confirm || *batch != "" || *apply || *pin || *unpin || *verified || *draft || *force {
+			if flags.NArg() != 0 || valueSet || sourceSet || kindSet || *history || *deleteMemory || *confirm || *batch != "" || *apply || *pin || *unpin || *verified || *draft || *force {
 				return errors.New("remember --list cannot be combined with a key or other operation flags")
 			}
 			if *brief {
@@ -81,14 +86,14 @@ func runCLI(ctx context.Context, service *product.Service, arguments []string, i
 			return writeJSON(output, result, err)
 		}
 		if *history {
-			if flags.NArg() != 1 || *value != "" || *source != "" || kindSet || *prefix != "" || *deleteMemory || *confirm || *batch != "" || *apply || *pin || *unpin || *verified || *draft || *force {
+			if flags.NArg() != 1 || valueSet || sourceSet || kindSet || *prefix != "" || *deleteMemory || *confirm || *batch != "" || *apply || *pin || *unpin || *verified || *draft || *force {
 				return errors.New("remember --history requires one key and cannot be combined with other operation flags")
 			}
 			result, err := service.MemoryVersions(ctx, flags.Arg(0))
 			return writeJSON(output, result, err)
 		}
 		if *batch != "" {
-			if flags.NArg() != 0 || *value != "" || *source != "" || kindSet || *prefix != "" || *deleteMemory || *confirm || *pin || *unpin || *verified || *draft {
+			if flags.NArg() != 0 || valueSet || sourceSet || kindSet || *prefix != "" || *deleteMemory || *confirm || *pin || *unpin || *verified || *draft {
 				return errors.New("remember --batch cannot be combined with a key or another operation")
 			}
 			changes, err := readMemoryBatch(input, *batch)
@@ -108,7 +113,7 @@ func runCLI(ctx context.Context, service *product.Service, arguments []string, i
 			return errors.New("remember requires one key")
 		}
 		if *deleteMemory || *confirm {
-			if (*deleteMemory && *confirm) || *value != "" || *source != "" || kindSet || *pin || *unpin || *verified || *draft {
+			if (*deleteMemory && *confirm) || valueSet || sourceSet || kindSet || *pin || *unpin || *verified || *draft {
 				return errors.New("remember --delete or --confirm requires one key and no value or source")
 			}
 			var result bool
@@ -128,13 +133,13 @@ func runCLI(ctx context.Context, service *product.Service, arguments []string, i
 			Force:    *force,
 		}
 		var valuePointer, sourcePointer *string
-		if *value != "" {
+		if valueSet {
 			valuePointer = value
 		}
-		if *source != "" {
+		if sourceSet {
 			sourcePointer = source
 		}
-		if valuePointer == nil && sourcePointer == nil && (opts.Pin || opts.Unpin || opts.Verified || opts.Draft) {
+		if !valueSet && !sourceSet && (opts.Pin || opts.Unpin || opts.Verified || opts.Draft) {
 			if kindSet {
 				return errors.New("remember requires --value or --source when setting --kind")
 			}

@@ -285,15 +285,15 @@ func TestUpgradeFrom028To029PreservesExistingMemoriesAsVerifiedAndDefaultsNewToD
 	if err != nil {
 		t.Fatal(err)
 	}
-	if legacy.Status != memory.StatusVerified || legacy.Pinned {
-		t.Fatalf("upgraded legacy memory = %#v, want status=verified pinned=false", legacy)
+	if legacy.Status != memory.StatusVerified || legacy.Pinned || legacy.UpdatedSeq != 0 {
+		t.Fatalf("upgraded legacy memory = %#v, want status=verified pinned=false updatedSeq=0", legacy)
 	}
 	versions, err := upgraded.MemoryVersions(ctx, "demo", "legacy.fact")
 	if err != nil || len(versions) != 1 || versions[0].Status != memory.StatusVerified || versions[0].Pinned {
 		t.Fatalf("upgraded legacy versions = %#v, %v", versions, err)
 	}
 
-	// Brand new memory defaults to draft + unpinned.
+	// Brand new memory defaults to draft + unpinned and receives a monotonic updated_seq.
 	freshVal := "Brand new draft memory"
 	freshEntry, err := memory.New("demo", "fresh.note", memory.Note, &freshVal, nil)
 	if err != nil {
@@ -303,7 +303,7 @@ func TestUpgradeFrom028To029PreservesExistingMemoriesAsVerifiedAndDefaultsNewToD
 		t.Fatal(err)
 	}
 	fresh, err := upgraded.Memory(ctx, "demo", "fresh.note")
-	if err != nil || fresh.Status != memory.StatusDraft || fresh.Pinned {
+	if err != nil || fresh.Status != memory.StatusDraft || fresh.Pinned || fresh.UpdatedSeq <= legacy.UpdatedSeq {
 		t.Fatalf("new memory after v029 = %#v, %v", fresh, err)
 	}
 

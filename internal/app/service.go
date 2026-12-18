@@ -160,11 +160,15 @@ func RemoveProject(ctx context.Context, databasePath, id string) (bool, error) {
 
 // Open opens the resolved Project without requiring any local directory or Git repository.
 func Open(ctx context.Context, databasePath, projectID string) (*Service, error) {
+	requestedID, err := project.RequestedID(projectID)
+	if err != nil {
+		return nil, err
+	}
 	database, err := store.Open(ctx, databasePath)
 	if err != nil {
 		return nil, err
 	}
-	registered, err := database.ResolveProject(ctx, project.RequestedID(projectID))
+	registered, err := database.ResolveProject(ctx, requestedID)
 	if err != nil {
 		database.Close()
 		return nil, err
@@ -420,7 +424,7 @@ func (s *Service) buildMemoryGetResult(ctx context.Context, entry memory.Memory,
 		}
 		return memory.Memory{}, false
 	}
-	logic := analyzeMemoryLogic(entry, links, lookup)
+	logic := analyzeMemoryLogic(entry, links, false, lookup)
 	if lookupErr != nil {
 		return GetResult{}, lookupErr
 	}
@@ -472,30 +476,55 @@ func (s *Service) QueryWithOptions(ctx context.Context, query string, opts Query
 	if err != nil {
 		return QueryResult{}, err
 	}
+	allowNode := func(node graph.Node) bool {
+		entry, isMemory := contextGraph.memoryByNode[node.ID]
+		if scope == "memory" && !isMemory {
+			return false
+		}
+		if scope == "ingested" && isMemory {
+			return false
+		}
+		if memoryOnlyFilters {
+			if !isMemory {
+				return false
+			}
+			if kindFilter != "" && entry.Kind != kindFilter {
+				return false
+			}
+			if prefixFilter != "" && !matchesKeyPrefix(entry.Key, prefixFilter) {
+				return false
+			}
+			if opts.VerifiedOnly && entry.Status != memory.StatusVerified {
+				return false
+			}
+		}
+		return true
+	}
+
 	seedLimit := max(limit, 16)
-	ftsIDs, err := s.store.SearchFTSScoped(ctx, s.project.ID, query, max(seedLimit*2, 32), effectiveScope)
+	ftsIDs, err := s.store.SearchFTSFiltered(ctx, s.project.ID, query, max(seedLimit*2, 32), store.FTSFilter{
+		Scope:        effectiveScope,
+		Kind:         kindFilter,
+		Prefix:       prefixFilter,
+		VerifiedOnly: opts.VerifiedOnly,
+	})
 	if err != nil {
 		return QueryResult{}, err
 	}
 	semanticNodes := contextGraph.nodes
-	if effectiveScope != "all" {
+	if effectiveScope != "all" || memoryOnlyFilters {
 		semanticNodes = make([]graph.Node, 0, len(contextGraph.nodes))
 		for _, node := range contextGraph.nodes {
-			_, isMemory := contextGraph.memoryByNode[node.ID]
-			if effectiveScope == "memory" && !isMemory {
-				continue
+			if allowNode(node) {
+				semanticNodes = append(semanticNodes, node)
 			}
-			if effectiveScope == "ingested" && isMemory {
-				continue
-			}
-			semanticNodes = append(semanticNodes, node)
 		}
 	}
 	semantic, err := s.semanticMatches(ctx, query, semanticNodes, min(limit, 8))
 	if err != nil {
 		return QueryResult{}, err
 	}
-	exactIDs := contextGraph.seedsScoped(query, effectiveScope)
+	exactIDs := contextGraph.seedsFiltered(query, allowNode)
 	ranked := graph.TypedPPR(contextGraph.nodes, contextGraph.edges, pprSeeds(semantic, exactIDs, ftsIDs, seedLimit))
 	byID := make(map[string]graph.Node, len(contextGraph.nodes))
 	for _, node := range contextGraph.nodes {
@@ -534,27 +563,10 @@ func (s *Service) QueryWithOptions(ctx context.Context, query string, opts Query
 		if !found || strings.TrimSpace(node.Content) == "" && strings.TrimSpace(node.MaterialURI) == "" && !exactSet[node.ID] && !ftsSet[node.ID] {
 			continue
 		}
+		if !allowNode(node) {
+			continue
+		}
 		entry, isMemory := contextGraph.memoryByNode[node.ID]
-		if scope == "memory" && !isMemory {
-			continue
-		}
-		if scope == "ingested" && isMemory {
-			continue
-		}
-		if memoryOnlyFilters {
-			if !isMemory {
-				continue
-			}
-			if kindFilter != "" && entry.Kind != kindFilter {
-				continue
-			}
-			if prefixFilter != "" && !matchesKeyPrefix(entry.Key, prefixFilter) {
-				continue
-			}
-			if opts.VerifiedOnly && entry.Status != memory.StatusVerified {
-				continue
-			}
-		}
 
 		signals := []QuerySignal{{Kind: "typed-ppr", Score: rank.Score}}
 		if score, found := semanticScores[node.ID]; found {
@@ -591,16 +603,16 @@ func (s *Service) QueryWithOptions(ctx context.Context, query string, opts Query
 			} else {
 				match.Source = ""
 			}
-			logic := analyzeMemoryLogic(entry, linksByKey[entry.Key], lookupMemory)
+			logic := analyzeMemoryLogic(entry, linksByKey[entry.Key], opts.VerifiedOnly, lookupMemory)
 			match.PrerequisiteUpdated = logic.PrerequisiteUpdated
 			match.StaleDependencies = logic.StaleDependencies
 			match.Contradictions = logic.Contradictions
 			match.SupersededBy = logic.SupersededBy
-			if entry.Pinned && len(logic.SupersededBy) == 0 {
+			if entry.Pinned && !logic.SupersededForRanking {
 				adjusted *= pinnedRankMultiplier
 				match.Signals = append(match.Signals, QuerySignal{Kind: "pinned", Score: pinnedRankMultiplier})
 			}
-			if len(logic.SupersededBy) > 0 {
+			if logic.SupersededForRanking {
 				adjusted *= supersededRankMultiplier
 				match.Signals = append(match.Signals, QuerySignal{Kind: "superseded", Score: supersededRankMultiplier})
 			}
@@ -620,7 +632,7 @@ func (s *Service) QueryWithOptions(ctx context.Context, query string, opts Query
 	for index, item := range scored {
 		matches[index] = item.match
 	}
-	return QueryResult{Matches: matches, Paths: contextGraph.branches(query, limit)}, nil
+	return QueryResult{Matches: matches, Paths: contextGraph.branchesFiltered(query, limit, allowNode)}, nil
 }
 
 // Ingest optionally scans a local directory or file into the project's observed

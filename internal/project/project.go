@@ -2,15 +2,18 @@
 package project
 
 import (
-	"bufio"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
 	"strings"
 )
 
-const MarkerFileName = ".purpory"
+const (
+	MarkerFileName     = ".purpory"
+	maxMarkerFileBytes = 8 * 1024
+)
 
 var (
 	ErrNotRegistered = errors.New("project is not registered")
@@ -23,16 +26,16 @@ type Project struct {
 	Description string `json:"description,omitempty"`
 }
 
-func RequestedID(explicitID string) string {
+func RequestedID(explicitID string) (string, error) {
 	if id := strings.TrimSpace(explicitID); id != "" {
-		return id
+		return id, nil
 	}
 	if id := strings.TrimSpace(os.Getenv("PURPORY_PROJECT_ID")); id != "" {
-		return id
+		return id, nil
 	}
 	cwd, err := os.Getwd()
 	if err != nil {
-		return ""
+		return "", nil
 	}
 	return MarkerProjectID(cwd)
 }
@@ -41,44 +44,54 @@ func RequestedID(explicitID string) string {
 // the nearest regular `.purpory` file and returns its first non-empty, non-#
 // line. Directories named `.purpory` (such as ~/.purpory) are skipped and `.git`
 // is never inspected.
-func MarkerProjectID(startDir string) string {
+func MarkerProjectID(startDir string) (string, error) {
 	dir := strings.TrimSpace(startDir)
 	if dir == "" {
-		return ""
+		return "", nil
 	}
 	absDir, err := filepath.Abs(dir)
 	if err != nil {
-		return ""
+		return "", fmt.Errorf("resolve marker directory: %w", err)
 	}
 	for {
 		candidate := filepath.Join(absDir, MarkerFileName)
 		info, statErr := os.Stat(candidate)
-		if statErr == nil && info.Mode().IsRegular() {
-			return readMarkerFile(candidate)
+		if statErr == nil {
+			if info.Mode().IsRegular() {
+				return readMarkerFile(candidate)
+			}
+		} else if !errors.Is(statErr, os.ErrNotExist) {
+			return "", fmt.Errorf("read %s: %w", candidate, statErr)
 		}
 		parent := filepath.Dir(absDir)
 		if parent == absDir {
-			return ""
+			return "", nil
 		}
 		absDir = parent
 	}
 }
 
-func readMarkerFile(path string) string {
+func readMarkerFile(path string) (string, error) {
 	file, err := os.Open(path)
 	if err != nil {
-		return ""
+		return "", fmt.Errorf("read %s: %w", path, err)
 	}
 	defer file.Close()
-	scanner := bufio.NewScanner(io.LimitReader(file, 8*1024))
-	for scanner.Scan() {
-		line := strings.TrimSpace(scanner.Text())
+	data, err := io.ReadAll(io.LimitReader(file, maxMarkerFileBytes+1))
+	if err != nil {
+		return "", fmt.Errorf("read %s: %w", path, err)
+	}
+	if len(data) > maxMarkerFileBytes {
+		return "", fmt.Errorf("read %s: marker file exceeds %d bytes", path, maxMarkerFileBytes)
+	}
+	for _, rawLine := range strings.Split(string(data), "\n") {
+		line := strings.TrimSpace(rawLine)
 		if line == "" || strings.HasPrefix(line, "#") {
 			continue
 		}
-		return line
+		return line, nil
 	}
-	return ""
+	return "", nil
 }
 
 func ValidateID(id string) (string, error) {

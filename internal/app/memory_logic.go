@@ -37,22 +37,24 @@ type BriefMemory struct {
 }
 
 type memoryLogic struct {
-	PrerequisiteUpdated bool
-	StaleDependencies   []string
-	Contradictions      []Contradiction
-	SupersededBy        []string
+	PrerequisiteUpdated  bool
+	StaleDependencies    []string
+	Contradictions       []Contradiction
+	SupersededBy         []string
+	SupersededForRanking bool
 }
 
-func analyzeMemoryLogic(entry memory.Memory, links []memory.Link, lookup func(key string) (memory.Memory, bool)) memoryLogic {
+func analyzeMemoryLogic(entry memory.Memory, links []memory.Link, verifiedOnly bool, lookup func(key string) (memory.Memory, bool)) memoryLogic {
 	staleSet := map[string]bool{}
 	contradictSet := map[string]bool{}
 	supersededSet := map[string]bool{}
+	supersededForRanking := false
 
 	for _, link := range links {
 		switch link.Relation {
 		case memory.RelationDependsOn:
 			if link.FromKey == entry.Key {
-				if dep, ok := lookup(link.ToKey); ok && isTimestampNewer(dep.UpdatedAt, entry.UpdatedAt) {
+				if dep, ok := lookup(link.ToKey); ok && isPrerequisiteNewer(dep, entry) {
 					staleSet[dep.Key] = true
 				}
 			}
@@ -64,7 +66,17 @@ func analyzeMemoryLogic(entry memory.Memory, links []memory.Link, lookup func(ke
 			}
 		case memory.RelationSupersedes:
 			if link.ToKey == entry.Key {
-				supersededSet[link.FromKey] = true
+				replacement, ok := lookup(link.FromKey)
+				if !ok {
+					continue
+				}
+				if verifiedOnly && replacement.Status != memory.StatusVerified {
+					continue
+				}
+				supersededSet[replacement.Key] = true
+				if entry.Status != memory.StatusVerified || replacement.Status == memory.StatusVerified {
+					supersededForRanking = true
+				}
 			}
 		}
 	}
@@ -92,8 +104,16 @@ func analyzeMemoryLogic(entry memory.Memory, links []memory.Link, lookup func(ke
 	}
 	if len(supersededSet) > 0 {
 		result.SupersededBy = sortedKeys(supersededSet)
+		result.SupersededForRanking = supersededForRanking
 	}
 	return result
+}
+
+func isPrerequisiteNewer(dep, entry memory.Memory) bool {
+	if dep.UpdatedSeq > 0 || entry.UpdatedSeq > 0 {
+		return dep.UpdatedSeq > entry.UpdatedSeq
+	}
+	return isTimestampNewer(dep.UpdatedAt, entry.UpdatedAt)
 }
 
 func sortedKeys(set map[string]bool) []string {
@@ -138,32 +158,66 @@ func matchesKeyPrefix(key, prefix string) bool {
 }
 
 func (s *Service) findSimilarKeys(ctx context.Context, entry memory.Memory) ([]string, error) {
-	memories, err := s.store.Memories(ctx, s.project.ID, "")
-	if err != nil || len(memories) <= 1 {
-		return nil, err
-	}
 	ftsQuery := strings.Join(memorySearchParts(entry), " ")
-	ftsIDs, err := s.store.SearchFTSScoped(ctx, s.project.ID, ftsQuery, 12, "memory")
+	ftsIDs, err := s.store.SearchFTSScoped(ctx, s.project.ID, ftsQuery, 13, "memory")
 	if err != nil {
 		return nil, err
 	}
+	selfID := memoryNodeID(entry)
 	ftsRank := make(map[string]int, len(ftsIDs))
-	for index, id := range ftsIDs {
-		ftsRank[id] = index
+	ftsKeys := make([]string, 0, len(ftsIDs))
+	rank := 0
+	for _, id := range ftsIDs {
+		if id == selfID {
+			continue
+		}
+		ftsRank[id] = rank
+		rank++
+		if _, key, ok := strings.Cut(id, ":"); ok && key != "" && key != entry.Key {
+			ftsKeys = append(ftsKeys, key)
+		}
 	}
+
+	entryParent, entryRoot := keyHierarchy(entry.Key)
+	prefixScope := entryRoot
+	if prefixScope == "" {
+		prefixScope = entry.Key
+	}
+
+	candidateMap := make(map[string]memory.Memory, len(ftsKeys))
+	if len(ftsKeys) > 0 {
+		ftsMemories, err := s.store.MemoriesByKeys(ctx, s.project.ID, ftsKeys)
+		if err != nil {
+			return nil, err
+		}
+		for _, other := range ftsMemories {
+			if other.Key != entry.Key {
+				candidateMap[other.Key] = other
+			}
+		}
+	}
+	prefixMemories, err := s.store.Memories(ctx, s.project.ID, prefixScope)
+	if err != nil {
+		return nil, err
+	}
+	for _, other := range prefixMemories {
+		if other.Key != entry.Key {
+			candidateMap[other.Key] = other
+		}
+	}
+	if len(candidateMap) == 0 {
+		return nil, nil
+	}
+
 	entryKeyTokens := tokenizeSet(entry.Key)
 	entryTextTokens := tokenizeSet(ftsQuery)
-	entryParent, entryRoot := keyHierarchy(entry.Key)
 
 	type scoredKey struct {
 		key   string
 		score float64
 	}
-	candidates := make([]scoredKey, 0, len(memories)-1)
-	for _, other := range memories {
-		if other.Key == entry.Key {
-			continue
-		}
+	candidates := make([]scoredKey, 0, len(candidateMap))
+	for _, other := range candidateMap {
 		var score float64
 		otherParent, otherRoot := keyHierarchy(other.Key)
 		if entryParent != "" && entryParent == otherParent {
@@ -172,8 +226,8 @@ func (s *Service) findSimilarKeys(ctx context.Context, entry memory.Memory) ([]s
 			score += 0.15
 		}
 		score += 0.60 * jaccard(entryKeyTokens, tokenizeSet(other.Key))
-		if rank, ok := ftsRank[memoryNodeID(other)]; ok {
-			score += 0.40 / float64(rank+1)
+		if ftsPos, ok := ftsRank[memoryNodeID(other)]; ok {
+			score += 0.40 / float64(ftsPos+1)
 		}
 		otherText := strings.Join(memorySearchParts(other), " ")
 		score += 0.40 * jaccard(entryTextTokens, tokenizeSet(otherText))

@@ -39,6 +39,33 @@ func boolToInt(v bool) int {
 	return 0
 }
 
+func blocksPinnedMutation(currentPinned bool, currentStatus memory.Status, opts SaveOptions, contentChanged bool) bool {
+	if !currentPinned || opts.Force {
+		return false
+	}
+	if contentChanged {
+		return true
+	}
+	if opts.PinSet && !opts.Pinned {
+		return true
+	}
+	if opts.StatusSet && opts.Status == memory.StatusDraft && currentStatus != memory.StatusDraft {
+		return true
+	}
+	return false
+}
+
+func nextUpdatedSeq(ctx context.Context, database databaseRunner, projectID string) (int64, error) {
+	var next int64
+	if err := database.QueryRowContext(ctx,
+		"SELECT COALESCE(MAX(updated_seq), 0) + 1 FROM memories WHERE project_id = ?",
+		projectID,
+	).Scan(&next); err != nil {
+		return 0, fmt.Errorf("next memory sequence: %w", err)
+	}
+	return next, nil
+}
+
 func (s *Store) SaveMemory(ctx context.Context, value memory.Memory) (SaveResult, error) {
 	return s.SaveMemoryWithOptions(ctx, value, SaveOptions{})
 }
@@ -93,7 +120,7 @@ func (s *Store) UpdateMemoryMetadata(ctx context.Context, projectID, key string,
 	}
 	currentPinned := pinnedInt != 0
 	currentStatus := memory.Status(statusRaw)
-	if currentPinned && opts.PinSet && !opts.Pinned && !opts.Force {
+	if blocksPinnedMutation(currentPinned, currentStatus, opts, false) {
 		return SaveResult{}, pinnedMemoryError{key: key}
 	}
 	nextPinned := currentPinned
@@ -107,12 +134,16 @@ func (s *Store) UpdateMemoryMetadata(ctx context.Context, projectID, key string,
 	if nextPinned == currentPinned && nextStatus == currentStatus {
 		return SaveResult{Action: "unchanged"}, nil
 	}
+	nextSeq, err := nextUpdatedSeq(ctx, tx, projectID)
+	if err != nil {
+		return SaveResult{}, err
+	}
 	bumpTimestamp := nextStatus == memory.StatusVerified && currentStatus != memory.StatusVerified
 	if _, err := tx.ExecContext(ctx, `
 		UPDATE memories
-		SET pinned = ?, status = ?, updated_at = CASE WHEN ? THEN unixepoch() ELSE updated_at END
+		SET pinned = ?, status = ?, updated_at = CASE WHEN ? THEN unixepoch() ELSE updated_at END, updated_seq = ?
 		WHERE project_id = ? AND key = ?
-	`, boolToInt(nextPinned), nextStatus, boolToInt(bumpTimestamp), projectID, key); err != nil {
+	`, boolToInt(nextPinned), nextStatus, boolToInt(bumpTimestamp), nextSeq, projectID, key); err != nil {
 		return SaveResult{}, fmt.Errorf("update memory: %w", err)
 	}
 	if err := tx.Commit(); err != nil {
@@ -171,7 +202,7 @@ func saveMemory(ctx context.Context, database databaseRunner, value memory.Memor
 		currentPinned := currentPinnedInt != 0
 		currentStatus := memory.Status(currentStatusRaw)
 		contentChanged := currentHash != value.Hash
-		if currentPinned && !opts.Force && (contentChanged || (opts.PinSet && !opts.Pinned)) {
+		if blocksPinnedMutation(currentPinned, currentStatus, opts, contentChanged) {
 			return SaveResult{}, pinnedMemoryError{key: value.Key}
 		}
 		nextPinned = currentPinned
@@ -192,21 +223,29 @@ func saveMemory(ctx context.Context, database databaseRunner, value memory.Memor
 			if nextPinned == currentPinned && nextStatus == currentStatus {
 				return SaveResult{Action: "unchanged"}, nil
 			}
+			nextSeq, err := nextUpdatedSeq(ctx, database, value.ProjectID)
+			if err != nil {
+				return SaveResult{}, err
+			}
 			bumpTimestamp := nextStatus == memory.StatusVerified && currentStatus != memory.StatusVerified
 			if _, err := database.ExecContext(ctx, `
 				UPDATE memories
-				SET pinned = ?, status = ?, updated_at = CASE WHEN ? THEN unixepoch() ELSE updated_at END
+				SET pinned = ?, status = ?, updated_at = CASE WHEN ? THEN unixepoch() ELSE updated_at END, updated_seq = ?
 				WHERE project_id = ? AND key = ?
-			`, boolToInt(nextPinned), nextStatus, boolToInt(bumpTimestamp), value.ProjectID, value.Key); err != nil {
+			`, boolToInt(nextPinned), nextStatus, boolToInt(bumpTimestamp), nextSeq, value.ProjectID, value.Key); err != nil {
 				return SaveResult{}, fmt.Errorf("save memory: update metadata: %w", err)
 			}
 			return SaveResult{Action: "updated"}, nil
 		}
 	}
 
+	nextSeq, err := nextUpdatedSeq(ctx, database, value.ProjectID)
+	if err != nil {
+		return SaveResult{}, err
+	}
 	if _, err := database.ExecContext(ctx, `
-		INSERT INTO memories (project_id, key, kind, value, source, content_hash, pinned, status)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+		INSERT INTO memories (project_id, key, kind, value, source, content_hash, pinned, status, updated_seq)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(project_id, key) DO UPDATE SET
 			kind = excluded.kind,
 			value = excluded.value,
@@ -214,8 +253,9 @@ func saveMemory(ctx context.Context, database databaseRunner, value memory.Memor
 			content_hash = excluded.content_hash,
 			pinned = excluded.pinned,
 			status = excluded.status,
-			updated_at = unixepoch()
-	`, value.ProjectID, value.Key, value.Kind, value.Value, value.Source, value.Hash, boolToInt(nextPinned), nextStatus); err != nil {
+			updated_at = unixepoch(),
+			updated_seq = excluded.updated_seq
+	`, value.ProjectID, value.Key, value.Kind, value.Value, value.Source, value.Hash, boolToInt(nextPinned), nextStatus, nextSeq); err != nil {
 		return SaveResult{}, fmt.Errorf("save memory: upsert: %w", err)
 	}
 	if currentKind != "" && memory.Kind(currentKind).NodeKind() != value.Kind.NodeKind() {
@@ -277,10 +317,10 @@ func (s *Store) Memory(ctx context.Context, projectID, key string) (memory.Memor
 	var pinnedInt int
 	var created, timestamp int64
 	err := s.db.QueryRowContext(ctx, `
-		SELECT project_id, key, kind, value, source, pinned, status, content_hash, created_at, updated_at
+		SELECT project_id, key, kind, value, source, pinned, status, content_hash, created_at, updated_at, updated_seq
 		FROM memories WHERE project_id = ? AND key = ?
 	`, projectID, key).Scan(
-		&value.ProjectID, &value.Key, &value.Kind, &value.Value, &value.Source, &pinnedInt, &value.Status, &value.Hash, &created, &timestamp,
+		&value.ProjectID, &value.Key, &value.Kind, &value.Value, &value.Source, &pinnedInt, &value.Status, &value.Hash, &created, &timestamp, &value.UpdatedSeq,
 	)
 	if err != nil {
 		return memory.Memory{}, fmt.Errorf("load memory: %w", err)
@@ -318,7 +358,7 @@ func (s *Store) MemoryVersions(ctx context.Context, projectID, key string) ([]me
 func (s *Store) Memories(ctx context.Context, projectID, prefix string) ([]memory.Memory, error) {
 	prefix = strings.TrimSuffix(strings.TrimSpace(prefix), ".")
 	query := `
-		SELECT project_id, key, kind, value, source, pinned, status, content_hash, created_at, updated_at
+		SELECT project_id, key, kind, value, source, pinned, status, content_hash, created_at, updated_at, updated_seq
 		FROM memories WHERE project_id = ?`
 	args := []any{projectID}
 	if prefix != "" {
@@ -331,15 +371,43 @@ func (s *Store) Memories(ctx context.Context, projectID, prefix string) ([]memor
 		return nil, fmt.Errorf("list memories: %w", err)
 	}
 	defer rows.Close()
+	return scanMemories(rows, "list memories")
+}
+
+func (s *Store) MemoriesByKeys(ctx context.Context, projectID string, keys []string) ([]memory.Memory, error) {
+	if len(keys) == 0 {
+		return nil, nil
+	}
+	placeholders := make([]string, len(keys))
+	args := make([]any, 0, len(keys)+1)
+	args = append(args, projectID)
+	for index, key := range keys {
+		placeholders[index] = "?"
+		args = append(args, key)
+	}
+	query := fmt.Sprintf(`
+		SELECT project_id, key, kind, value, source, pinned, status, content_hash, created_at, updated_at, updated_seq
+		FROM memories WHERE project_id = ? AND key IN (%s)
+		ORDER BY key
+	`, strings.Join(placeholders, ","))
+	rows, err := s.db.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, fmt.Errorf("load memories by keys: %w", err)
+	}
+	defer rows.Close()
+	return scanMemories(rows, "load memories by keys")
+}
+
+func scanMemories(rows *sql.Rows, op string) ([]memory.Memory, error) {
 	var values []memory.Memory
 	for rows.Next() {
 		var value memory.Memory
 		var pinnedInt int
 		var created, timestamp int64
 		if err := rows.Scan(
-			&value.ProjectID, &value.Key, &value.Kind, &value.Value, &value.Source, &pinnedInt, &value.Status, &value.Hash, &created, &timestamp,
+			&value.ProjectID, &value.Key, &value.Kind, &value.Value, &value.Source, &pinnedInt, &value.Status, &value.Hash, &created, &timestamp, &value.UpdatedSeq,
 		); err != nil {
-			return nil, fmt.Errorf("list memories: scan: %w", err)
+			return nil, fmt.Errorf("%s: scan: %w", op, err)
 		}
 		value.Pinned = pinnedInt != 0
 		value.CreatedAt = time.Unix(created, 0).UTC().Format(time.RFC3339)
@@ -347,7 +415,7 @@ func (s *Store) Memories(ctx context.Context, projectID, prefix string) ([]memor
 		values = append(values, value)
 	}
 	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("list memories: %w", err)
+		return nil, fmt.Errorf("%s: %w", op, err)
 	}
 	return values, nil
 }

@@ -383,7 +383,7 @@ func TestPinProtectionAndTrustStatusTransitions(t *testing.T) {
 		t.Fatalf("confirm on pinned memory failed: %v %v", ok, err)
 	}
 
-	// Overwrite, unpin, and delete are all rejected without --force.
+	// Overwrite, unpin, draft downgrade, and delete are all rejected without --force.
 	v4 := "Unauthorized overwrite"
 	entry4, _ := memory.New("demo", "core.rule", memory.Decision, &v4, nil)
 	if _, err := database.SaveMemory(ctx, entry4); !errors.Is(err, memory.ErrPinned) {
@@ -392,8 +392,30 @@ func TestPinProtectionAndTrustStatusTransitions(t *testing.T) {
 	if _, err := database.UpdateMemoryMetadata(ctx, "demo", "core.rule", SaveOptions{PinSet: true, Pinned: false}); !errors.Is(err, memory.ErrPinned) {
 		t.Fatalf("unpin without force = %v, want ErrPinned", err)
 	}
+	if _, err := database.UpdateMemoryMetadata(ctx, "demo", "core.rule", SaveOptions{StatusSet: true, Status: memory.StatusDraft}); !errors.Is(err, memory.ErrPinned) {
+		t.Fatalf("draft downgrade via metadata without force = %v, want ErrPinned", err)
+	}
+	if _, err := database.SaveMemoryWithOptions(ctx, entry3, SaveOptions{StatusSet: true, Status: memory.StatusDraft}); !errors.Is(err, memory.ErrPinned) {
+		t.Fatalf("draft downgrade via same-content save without force = %v, want ErrPinned", err)
+	}
 	if _, err := database.DeleteMemory(ctx, "demo", "core.rule"); !errors.Is(err, memory.ErrPinned) {
 		t.Fatalf("delete pinned without force = %v, want ErrPinned", err)
+	}
+
+	// Forced draft downgrade succeeds, and non-destructive confirm promotes back without --force.
+	if _, err := database.UpdateMemoryMetadata(ctx, "demo", "core.rule", SaveOptions{StatusSet: true, Status: memory.StatusDraft, Force: true}); err != nil {
+		t.Fatalf("forced draft downgrade failed: %v", err)
+	}
+	got, _ = database.Memory(ctx, "demo", "core.rule")
+	if got.Status != memory.StatusDraft || !got.Pinned {
+		t.Fatalf("state after forced draft downgrade unexpected: %#v", got)
+	}
+	if ok, err := database.ConfirmMemory(ctx, "demo", "core.rule"); err != nil || !ok {
+		t.Fatalf("re-confirm after draft downgrade failed: %v %v", ok, err)
+	}
+	got, _ = database.Memory(ctx, "demo", "core.rule")
+	if got.Status != memory.StatusVerified || !got.Pinned {
+		t.Fatalf("state after re-confirm unexpected: %#v", got)
 	}
 
 	// Batch --apply touching a pinned memory fails atomically without --force.
@@ -440,5 +462,68 @@ func TestPinProtectionAndTrustStatusTransitions(t *testing.T) {
 	}
 	if deleted, err := database.DeleteMemoryWithForce(ctx, "demo", "core.rule", true); err != nil || !deleted {
 		t.Fatalf("forced delete failed: %v %v", deleted, err)
+	}
+}
+
+func TestBatchPreviewAndApplyAlignStatusAndTrimWhitespace(t *testing.T) {
+	ctx := context.Background()
+	database, err := Open(ctx, filepath.Join(t.TempDir(), "batch-status.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = database.Close() })
+	if err := database.SaveProject(ctx, project.Project{ID: "demo", Name: "Demo"}); err != nil {
+		t.Fatal(err)
+	}
+
+	val := "Stable value"
+	entry, _ := memory.New("demo", "status.item", memory.Note, &val, nil)
+	if _, err := database.SaveMemory(ctx, entry); err != nil {
+		t.Fatal(err)
+	}
+	stored, _ := database.Memory(ctx, "demo", "status.item")
+
+	// Status-only change (draft -> " verified ") must preview as "updated" and apply as "updated".
+	promote := []memory.BatchChange{{
+		Key:             "status.item",
+		Kind:            memory.Note,
+		Value:           &val,
+		Status:          " verified ",
+		ExpectedHash:    &stored.Hash,
+		ExpectedHashSet: true,
+	}}
+	preview, err := database.PreviewMemoryBatch(ctx, "demo", promote, false)
+	if err != nil || preview.Changes[0].Action != "updated" {
+		t.Fatalf("status-only batch preview = %#v, %v; want action=updated", preview, err)
+	}
+	applied, err := database.PreviewMemoryBatch(ctx, "demo", promote, true)
+	if err != nil || !applied.Applied || applied.Changes[0].Action != "updated" {
+		t.Fatalf("status-only batch apply = %#v, %v; want action=updated", applied, err)
+	}
+	stored, _ = database.Memory(ctx, "demo", "status.item")
+	if stored.Status != memory.StatusVerified {
+		t.Fatalf("status after batch promote = %q, want verified", stored.Status)
+	}
+
+	// Whitespace-only status must be treated as unset: unchanged in preview and apply, keeping verified.
+	whitespaceStatus := []memory.BatchChange{{
+		Key:             "status.item",
+		Kind:            memory.Note,
+		Value:           &val,
+		Status:          "   ",
+		ExpectedHash:    &stored.Hash,
+		ExpectedHashSet: true,
+	}}
+	previewWS, err := database.PreviewMemoryBatch(ctx, "demo", whitespaceStatus, false)
+	if err != nil || previewWS.Changes[0].Action != "unchanged" {
+		t.Fatalf("whitespace status preview = %#v, %v; want unchanged", previewWS, err)
+	}
+	appliedWS, err := database.PreviewMemoryBatch(ctx, "demo", whitespaceStatus, true)
+	if err != nil || !appliedWS.Applied || appliedWS.Changes[0].Action != "unchanged" {
+		t.Fatalf("whitespace status apply = %#v, %v; want unchanged", appliedWS, err)
+	}
+	stored, _ = database.Memory(ctx, "demo", "status.item")
+	if stored.Status != memory.StatusVerified {
+		t.Fatalf("whitespace status unexpectedly downgraded verified memory: %#v", stored)
 	}
 }
