@@ -58,9 +58,6 @@ func renderQuery(result product.QueryResult, limit int) string {
 		if match.Source != "" {
 			lines = append(lines, "   source: "+oneLine(match.Source))
 		}
-		if match.PrerequisiteUpdated && len(match.StaleDependencies) > 0 {
-			lines = append(lines, "   warning: prerequisite updated (stale dependencies: "+strings.Join(match.StaleDependencies, ", ")+")")
-		}
 		if len(match.SupersededBy) > 0 {
 			lines = append(lines, "   superseded by: "+strings.Join(match.SupersededBy, ", "))
 		}
@@ -95,9 +92,6 @@ func renderGet(result product.GetResult) string {
 		}
 		if item.Source != nil {
 			lines = append(lines, "source: "+*item.Source)
-		}
-		if result.PrerequisiteUpdated && len(result.StaleDependencies) > 0 {
-			lines = append(lines, "warning: prerequisite updated (stale dependencies: "+strings.Join(result.StaleDependencies, ", ")+")")
 		}
 		if len(result.SupersededBy) > 0 {
 			lines = append(lines, "superseded by: "+strings.Join(result.SupersededBy, ", "))

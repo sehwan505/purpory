@@ -285,15 +285,15 @@ func TestUpgradeFrom028To029PreservesExistingMemoriesAsVerifiedAndDefaultsNewToD
 	if err != nil {
 		t.Fatal(err)
 	}
-	if legacy.Status != memory.StatusVerified || legacy.Pinned || legacy.UpdatedSeq != 0 {
-		t.Fatalf("upgraded legacy memory = %#v, want status=verified pinned=false updatedSeq=0", legacy)
+	if legacy.Status != memory.StatusVerified || legacy.Pinned {
+		t.Fatalf("upgraded legacy memory = %#v, want status=verified pinned=false", legacy)
 	}
 	versions, err := upgraded.MemoryVersions(ctx, "demo", "legacy.fact")
 	if err != nil || len(versions) != 1 || versions[0].Status != memory.StatusVerified || versions[0].Pinned {
 		t.Fatalf("upgraded legacy versions = %#v, %v", versions, err)
 	}
 
-	// Brand new memory defaults to draft + unpinned and receives a monotonic updated_seq.
+	// Brand new memory defaults to draft + unpinned.
 	freshVal := "Brand new draft memory"
 	freshEntry, err := memory.New("demo", "fresh.note", memory.Note, &freshVal, nil)
 	if err != nil {
@@ -303,7 +303,7 @@ func TestUpgradeFrom028To029PreservesExistingMemoriesAsVerifiedAndDefaultsNewToD
 		t.Fatal(err)
 	}
 	fresh, err := upgraded.Memory(ctx, "demo", "fresh.note")
-	if err != nil || fresh.Status != memory.StatusDraft || fresh.Pinned || fresh.UpdatedSeq <= legacy.UpdatedSeq {
+	if err != nil || fresh.Status != memory.StatusDraft || fresh.Pinned {
 		t.Fatalf("new memory after v029 = %#v, %v", fresh, err)
 	}
 
@@ -371,49 +371,5 @@ func TestProjectOrderBreaksTimestampTiesByID(t *testing.T) {
 	projects, err := database.Projects(ctx)
 	if err != nil || projects[0].ID != "a" {
 		t.Fatalf("project tie: %#v %v", projects, err)
-	}
-}
-
-func TestManualBatchRejectsStaleHashesWithoutPartialWrites(t *testing.T) {
-	ctx := context.Background()
-	database, err := Open(ctx, filepath.Join(t.TempDir(), "purpory.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer database.Close()
-	if err := database.SaveProject(ctx, project.Project{ID: "demo", Name: "Demo"}); err != nil {
-		t.Fatal(err)
-	}
-	old := "before"
-	for _, key := range []string{"policy.one", "policy.two"} {
-		entry, err := memory.New("demo", key, memory.Note, &old, nil)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if _, err := database.SaveMemory(ctx, entry); err != nil {
-			t.Fatal(err)
-		}
-	}
-	first, err := database.Memory(ctx, "demo", "policy.one")
-	if err != nil {
-		t.Fatal(err)
-	}
-	next, stale := "after", "stale"
-	changes := []memory.BatchChange{
-		{Key: "policy.one", Kind: memory.Note, Value: &next, ExpectedHash: &first.Hash, ExpectedHashSet: true},
-		{Key: "policy.two", Kind: memory.Note, Value: &next, ExpectedHash: &stale, ExpectedHashSet: true},
-	}
-	result, err := database.PreviewMemoryBatch(ctx, "demo", changes, true)
-	if err != nil || result.Applied || result.Changes[1].Action != "conflict" {
-		t.Fatalf("stale batch accepted: %#v %v", result, err)
-	}
-	unchanged, err := database.Memory(ctx, "demo", "policy.one")
-	if err != nil || unchanged.Hash != first.Hash {
-		t.Fatalf("partial batch write: %#v %v", unchanged, err)
-	}
-	changes[1].ExpectedHash = &first.Hash
-	result, err = database.PreviewMemoryBatch(ctx, "demo", changes, true)
-	if err != nil || !result.Applied || result.Changes[0].VersionID == 0 || result.Changes[1].VersionID == 0 {
-		t.Fatalf("valid batch rejected: %#v %v", result, err)
 	}
 }

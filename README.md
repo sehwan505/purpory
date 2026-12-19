@@ -62,30 +62,28 @@ purpory remember thesis.moat --kind decision \
   --source "reports/2026-framework.md"
 
 # Promote to verified and pin core invariants (protected against overwrite/unpin/delete without --force)
-purpory remember --confirm thesis.moat
+purpory remember thesis.moat --verified
 purpory remember thesis.moat --pin
 
 purpory remember checklist.earnings --kind note --verified \
   --value "Verify gross margin trend and FCF conversion every quarter."
 
-# Connect related memories (any label, plus native semantics for depends_on, contradicts, supersedes)
-purpory link checklist.earnings thesis.moat --relation depends_on
+# Connect related memories (any label; native semantics for contradicts and supersedes)
+purpory link checklist.earnings thesis.moat --relation supports
 purpory link --list thesis.moat
 
 # Read a single memory, its links, and trust/logic signals
 purpory get thesis.moat
 
-# 1-step recall with optional scope/kind/prefix/verified filters
+# 1-step recall (use --verified to return only verified memories)
 purpory query "cash flow margin"
-purpory query --scope memory --kind decision --prefix thesis --verified-only "cash flow"
+purpory query --verified "cash flow"
 purpory query --json "cash flow margin"
 
-# Compact session-start index, history, and atomic batches
+# Compact session-start index, history, and deletion
 purpory remember --list --brief
 purpory remember --list
 purpory remember --history thesis.moat
-purpory remember --batch changes.json          # preview
-purpory remember --batch changes.json --apply  # atomic optimistic apply (add --force for pinned keys)
 purpory remember --delete checklist.earnings
 ```
 

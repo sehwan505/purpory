@@ -5,9 +5,9 @@ Read `docs/CONVENTIONS.md`, `docs/ARCHITECTURE.md`, and `docs/MEMORY_GUIDE.md` b
 Purpory is a domain-neutral project-memory CLI for both knowledge/research
 workflows and software development. Durable memory storage and recall (`project`,
 `remember`, `get`, `link`, `query`) with trust states (`draft`/`verified`),
-`pin` protection, and universal logical relations (`depends_on`, `contradicts`,
-`supersedes`) are the core; local file/code ingestion (`ingest <path>`) and
-embeddings (`embed`, `model`) are optional capabilities.
+`pin` protection, and universal logical relations (`contradicts`, `supersedes`)
+are the core; local file/code ingestion (`ingest <path>`) and embeddings
+(`embed`, `model`) are optional capabilities.
 
 - Preserve simplicity, consistency, and extensibility, in that order.
 - Keep the core Project, memory, link, and retrieval models domain-neutral and

@@ -17,25 +17,23 @@ func TestMemoryLifecycle(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if confirmed, err := service.ConfirmMemory(ctx, "knowledge.deploy"); err != nil || !confirmed {
-		t.Fatalf("memory was not confirmed: %v %v", confirmed, err)
+	if _, err := service.RememberWithOptions(ctx, "knowledge.deploy", "", nil, nil, RememberOptions{Pin: true}); err != nil {
+		t.Fatalf("memory was not pinned: %v", err)
+	}
+	if promoted, err := service.RememberWithOptions(ctx, "knowledge.deploy", "", nil, nil, RememberOptions{Verified: true}); err != nil || promoted.Action != "updated" {
+		t.Fatalf("pinned memory was not promoted to verified without force: %#v %v", promoted, err)
 	}
 
 	changed := "Deploy only from tagged releases."
+	updated, err := service.RememberWithOptions(ctx, "knowledge.deploy", memory.Note, &changed, nil, RememberOptions{Force: true})
+	if err != nil || updated.VersionID <= created.VersionID {
+		t.Fatalf("memory was not updated: %#v %v", updated, err)
+	}
 	current, err := service.store.Memory(ctx, "demo", "knowledge.deploy")
-	if err != nil {
-		t.Fatal(err)
+	if err != nil || current.Status != memory.StatusDraft || !current.Pinned {
+		t.Fatalf("unexpected memory state after unverified update: %#v %v", current, err)
 	}
-	batch := []memory.BatchChange{{Key: "knowledge.deploy", Kind: memory.Note, Value: &changed, ExpectedHash: &current.Hash, ExpectedHashSet: true}}
-	preview, err := service.MemoryBatch(ctx, batch, false)
-	if err != nil || preview.Applied || preview.Changes[0].ExpectedHash == nil {
-		t.Fatalf("unexpected batch preview: %#v %v", preview, err)
-	}
-	applied, err := service.MemoryBatch(ctx, batch, true)
-	if err != nil || !applied.Applied || applied.Changes[0].VersionID <= created.VersionID {
-		t.Fatalf("batch was not applied: %#v %v", applied, err)
-	}
-	if deleted, err := service.DeleteMemory(ctx, "knowledge.deploy"); err != nil || !deleted {
+	if deleted, err := service.DeleteMemoryWithForce(ctx, "knowledge.deploy", true); err != nil || !deleted {
 		t.Fatalf("memory was not deleted: %v %v", deleted, err)
 	}
 }

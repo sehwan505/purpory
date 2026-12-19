@@ -43,15 +43,11 @@ type RememberOptions struct {
 	Pin      bool
 	Unpin    bool
 	Verified bool
-	Draft    bool
 	Force    bool
 }
 
 type QueryOptions struct {
 	Limit        int
-	Scope        string
-	Kind         string
-	Prefix       string
 	VerifiedOnly bool
 }
 
@@ -61,20 +57,18 @@ type QueryResult struct {
 }
 
 type QueryMatch struct {
-	Key                 string          `json:"key,omitempty"`
-	Kind                string          `json:"kind"`
-	Label               string          `json:"label"`
-	Value               string          `json:"value,omitempty"`
-	Source              string          `json:"source,omitempty"`
-	Pinned              bool            `json:"pinned,omitempty"`
-	Status              memory.Status   `json:"status,omitempty"`
-	UpdatedAt           string          `json:"updatedAt,omitempty"`
-	PrerequisiteUpdated bool            `json:"prerequisiteUpdated,omitempty"`
-	StaleDependencies   []string        `json:"staleDependencies,omitempty"`
-	Contradictions      []Contradiction `json:"contradictions,omitempty"`
-	SupersededBy        []string        `json:"supersededBy,omitempty"`
-	Node                graph.Node      `json:"node"`
-	Signals             []QuerySignal   `json:"signals"`
+	Key            string          `json:"key,omitempty"`
+	Kind           string          `json:"kind"`
+	Label          string          `json:"label"`
+	Value          string          `json:"value,omitempty"`
+	Source         string          `json:"source,omitempty"`
+	Pinned         bool            `json:"pinned,omitempty"`
+	Status         memory.Status   `json:"status,omitempty"`
+	UpdatedAt      string          `json:"updatedAt,omitempty"`
+	Contradictions []Contradiction `json:"contradictions,omitempty"`
+	SupersededBy   []string        `json:"supersededBy,omitempty"`
+	Node           graph.Node      `json:"node"`
+	Signals        []QuerySignal   `json:"signals"`
 }
 
 type QuerySignal struct {
@@ -83,13 +77,11 @@ type QuerySignal struct {
 }
 
 type GetResult struct {
-	Memory              *memory.Memory  `json:"memory,omitempty"`
-	Links               []memory.Link   `json:"links,omitempty"`
-	PrerequisiteUpdated bool            `json:"prerequisiteUpdated,omitempty"`
-	StaleDependencies   []string        `json:"staleDependencies,omitempty"`
-	Contradictions      []Contradiction `json:"contradictions,omitempty"`
-	SupersededBy        []string        `json:"supersededBy,omitempty"`
-	Node                *graph.Node     `json:"node,omitempty"`
+	Memory         *memory.Memory  `json:"memory,omitempty"`
+	Links          []memory.Link   `json:"links,omitempty"`
+	Contradictions []Contradiction `json:"contradictions,omitempty"`
+	SupersededBy   []string        `json:"supersededBy,omitempty"`
+	Node           *graph.Node     `json:"node,omitempty"`
 }
 
 type IngestResult struct {
@@ -231,9 +223,6 @@ func (s *Service) RememberWithOptions(ctx context.Context, key string, kind memo
 	if opts.Pin && opts.Unpin {
 		return store.SaveResult{}, errors.New("remember: --pin and --unpin cannot be combined")
 	}
-	if opts.Verified && opts.Draft {
-		return store.SaveResult{}, errors.New("remember: --verified and --draft cannot be combined")
-	}
 	saveOpts := store.SaveOptions{
 		Force: opts.Force,
 	}
@@ -247,9 +236,6 @@ func (s *Service) RememberWithOptions(ctx context.Context, key string, kind memo
 	if opts.Verified {
 		saveOpts.StatusSet = true
 		saveOpts.Status = memory.StatusVerified
-	} else if opts.Draft {
-		saveOpts.StatusSet = true
-		saveOpts.Status = memory.StatusDraft
 	}
 	if value == nil && source == nil && (saveOpts.PinSet || saveOpts.StatusSet) {
 		return s.store.UpdateMemoryMetadata(ctx, s.project.ID, key, saveOpts)
@@ -331,33 +317,6 @@ func (s *Service) DeleteMemoryWithForce(ctx context.Context, key string, force b
 	return s.store.DeleteMemoryWithForce(ctx, s.project.ID, key, force)
 }
 
-func (s *Service) ConfirmMemory(ctx context.Context, key string) (bool, error) {
-	return s.store.ConfirmMemory(ctx, s.project.ID, key)
-}
-
-func (s *Service) MemoryBatch(ctx context.Context, changes []memory.BatchChange, apply bool) (memory.BatchResult, error) {
-	return s.MemoryBatchWithForce(ctx, changes, apply, false)
-}
-
-func (s *Service) MemoryBatchWithForce(ctx context.Context, changes []memory.BatchChange, apply, force bool) (memory.BatchResult, error) {
-	result, err := s.store.PreviewMemoryBatchWithForce(ctx, s.project.ID, changes, apply, force)
-	if err != nil || !result.Applied {
-		return result, err
-	}
-	var nodeIDs []string
-	for _, change := range result.Changes {
-		entry, loadErr := s.store.Memory(ctx, s.project.ID, change.Key)
-		if loadErr != nil {
-			return result, loadErr
-		}
-		nodeIDs = append(nodeIDs, memoryNodeID(entry))
-	}
-	if err := s.syncNodeEmbeddings(ctx, nodeIDs); err != nil {
-		return result, err
-	}
-	return result, nil
-}
-
 func (s *Service) Link(ctx context.Context, fromKey, toKey, relation string) (memory.Link, error) {
 	return s.store.SaveLink(ctx, s.project.ID, fromKey, toKey, relation)
 }
@@ -429,12 +388,10 @@ func (s *Service) buildMemoryGetResult(ctx context.Context, entry memory.Memory,
 		return GetResult{}, lookupErr
 	}
 	return GetResult{
-		Memory:              &entry,
-		Links:               links,
-		PrerequisiteUpdated: logic.PrerequisiteUpdated,
-		StaleDependencies:   logic.StaleDependencies,
-		Contradictions:      logic.Contradictions,
-		SupersededBy:        logic.SupersededBy,
+		Memory:         &entry,
+		Links:          links,
+		Contradictions: logic.Contradictions,
+		SupersededBy:   logic.SupersededBy,
 	}, nil
 }
 
@@ -451,71 +408,24 @@ func (s *Service) QueryWithOptions(ctx context.Context, query string, opts Query
 	if limit <= 0 || limit > 100 {
 		limit = 20
 	}
-	scope := strings.TrimSpace(opts.Scope)
-	if scope == "" {
-		scope = "all"
-	}
-	if scope != "all" && scope != "memory" && scope != "ingested" {
-		return QueryResult{}, fmt.Errorf("query context: unsupported scope %q (want all, memory, or ingested)", scope)
-	}
-	kindFilter := memory.Kind(strings.TrimSpace(opts.Kind))
-	if kindFilter != "" && kindFilter != memory.Note && kindFilter != memory.Decision && kindFilter != memory.Reference {
-		return QueryResult{}, fmt.Errorf("query context: unsupported kind %q (want note, decision, or reference)", opts.Kind)
-	}
-	prefixFilter := strings.TrimSuffix(strings.TrimSpace(opts.Prefix), ".")
-	memoryOnlyFilters := kindFilter != "" || prefixFilter != "" || opts.VerifiedOnly
-	if scope == "ingested" && memoryOnlyFilters {
-		return QueryResult{Matches: []QueryMatch{}}, nil
-	}
-	effectiveScope := scope
-	if effectiveScope == "all" && memoryOnlyFilters {
-		effectiveScope = "memory"
-	}
 
 	contextGraph, err := s.contextGraph(ctx)
 	if err != nil {
 		return QueryResult{}, err
 	}
-	allowNode := func(node graph.Node) bool {
-		entry, isMemory := contextGraph.memoryByNode[node.ID]
-		if scope == "memory" && !isMemory {
-			return false
-		}
-		if scope == "ingested" && isMemory {
-			return false
-		}
-		if memoryOnlyFilters {
-			if !isMemory {
-				return false
-			}
-			if kindFilter != "" && entry.Kind != kindFilter {
-				return false
-			}
-			if prefixFilter != "" && !matchesKeyPrefix(entry.Key, prefixFilter) {
-				return false
-			}
-			if opts.VerifiedOnly && entry.Status != memory.StatusVerified {
-				return false
-			}
-		}
-		return true
-	}
 
 	seedLimit := max(limit, 16)
 	ftsIDs, err := s.store.SearchFTSFiltered(ctx, s.project.ID, query, max(seedLimit*2, 32), store.FTSFilter{
-		Scope:        effectiveScope,
-		Kind:         kindFilter,
-		Prefix:       prefixFilter,
 		VerifiedOnly: opts.VerifiedOnly,
 	})
 	if err != nil {
 		return QueryResult{}, err
 	}
 	semanticNodes := contextGraph.nodes
-	if effectiveScope != "all" || memoryOnlyFilters {
+	if opts.VerifiedOnly {
 		semanticNodes = make([]graph.Node, 0, len(contextGraph.nodes))
 		for _, node := range contextGraph.nodes {
-			if allowNode(node) {
+			if contextGraph.isVerifiedMemory(node.ID) {
 				semanticNodes = append(semanticNodes, node)
 			}
 		}
@@ -524,7 +434,7 @@ func (s *Service) QueryWithOptions(ctx context.Context, query string, opts Query
 	if err != nil {
 		return QueryResult{}, err
 	}
-	exactIDs := contextGraph.seedsFiltered(query, allowNode)
+	exactIDs := contextGraph.seeds(query, opts.VerifiedOnly)
 	ranked := graph.TypedPPR(contextGraph.nodes, contextGraph.edges, pprSeeds(semantic, exactIDs, ftsIDs, seedLimit))
 	byID := make(map[string]graph.Node, len(contextGraph.nodes))
 	for _, node := range contextGraph.nodes {
@@ -563,10 +473,10 @@ func (s *Service) QueryWithOptions(ctx context.Context, query string, opts Query
 		if !found || strings.TrimSpace(node.Content) == "" && strings.TrimSpace(node.MaterialURI) == "" && !exactSet[node.ID] && !ftsSet[node.ID] {
 			continue
 		}
-		if !allowNode(node) {
+		entry, isMemory := contextGraph.memoryByNode[node.ID]
+		if opts.VerifiedOnly && (!isMemory || entry.Status != memory.StatusVerified) {
 			continue
 		}
-		entry, isMemory := contextGraph.memoryByNode[node.ID]
 
 		signals := []QuerySignal{{Kind: "typed-ppr", Score: rank.Score}}
 		if score, found := semanticScores[node.ID]; found {
@@ -604,8 +514,6 @@ func (s *Service) QueryWithOptions(ctx context.Context, query string, opts Query
 				match.Source = ""
 			}
 			logic := analyzeMemoryLogic(entry, linksByKey[entry.Key], opts.VerifiedOnly, lookupMemory)
-			match.PrerequisiteUpdated = logic.PrerequisiteUpdated
-			match.StaleDependencies = logic.StaleDependencies
 			match.Contradictions = logic.Contradictions
 			match.SupersededBy = logic.SupersededBy
 			if entry.Pinned && !logic.SupersededForRanking {
@@ -632,7 +540,7 @@ func (s *Service) QueryWithOptions(ctx context.Context, query string, opts Query
 	for index, item := range scored {
 		matches[index] = item.match
 	}
-	return QueryResult{Matches: matches, Paths: contextGraph.branchesFiltered(query, limit, allowNode)}, nil
+	return QueryResult{Matches: matches, Paths: contextGraph.branches(query, limit, opts.VerifiedOnly)}, nil
 }
 
 // Ingest optionally scans a local directory or file into the project's observed

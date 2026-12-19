@@ -21,19 +21,16 @@ prompts or creating duplicate keys.
    ```
 2. **Query durable memory before searching raw files**:
    ```sh
-   purpory query --scope memory "cash flow margin"
-   purpory query --scope memory --kind decision --verified-only "risk limit"
+   purpory query "cash flow margin"
+   purpory query --verified "risk limit"
    ```
 
-### Step 2 — During Work (Inspect Dependencies & Constraints)
+### Step 2 — During Work (Inspect Constraints & Relations)
 Use `get <key>` before relying on a key decision or thesis:
 ```sh
 purpory get thesis.nvda.moat
 ```
 Check the logical flags returned by `get` and `query`:
-- **`prerequisiteUpdated: true` / `staleDependencies`**: An upstream memory linked
-  via `depends_on` was updated more recently. Re-check this memory, then either
-  update it or run `purpory remember --confirm <key>`.
 - **`contradictions`**: One or more memories linked via `contradicts` hold
   opposing evidence or constraints. Read them before drawing conclusions.
 - **`supersededBy`**: A newer memory replaced this one via `supersedes`. Follow
@@ -49,13 +46,13 @@ purpory remember thesis.nvda.margin --kind decision \
   --source "reports/2026-q3-nvda.md"
 
 # Promote once verified (or pass --verified directly when already verified):
-purpory remember --confirm thesis.nvda.margin
+purpory remember thesis.nvda.margin --verified
 
 # Protect core invariants from accidental overwrites or deletion:
 purpory remember thesis.nvda.margin --pin
 
-# Record logical structure:
-purpory link thesis.nvda.margin macro.gpu_demand --relation depends_on
+# Record logical structure (any label, plus native contradicts / supersedes):
+purpory link risk.nvda.margin thesis.nvda.margin --relation contradicts
 ```
 Check `similarKeys` in the `remember` JSON output. If Purpory surfaces an
 existing key covering the same topic, update or supersede that key instead of
@@ -79,7 +76,7 @@ Use **topic-first, dot-separated keys** (`<domain>.<topic>.<aspect>`):
 - **`reference`**: Pointers to external documents, URLs, reports, or specifications (`--source` alone or with `--value`).
 
 ### Preventing Key Fragmentation
-- Query `--prefix <area>` or `--list --brief --prefix <area>` before inventing a new top-level prefix.
+- Check `purpory remember --list --brief --prefix <area>` before inventing a new top-level prefix.
 - Watch `similarKeys` returned by `purpory remember`: up to 3 overlapping existing keys are suggested automatically.
 
 ---
@@ -88,33 +85,29 @@ Use **topic-first, dot-separated keys** (`<domain>.<topic>.<aspect>`):
 
 ### Trust Status (`draft` / `verified`)
 - Every newly saved memory defaults to **`draft`** unless `--verified` is passed.
-- Promote an existing memory with `purpory remember --confirm <key>` (sets `status = verified` and refreshes `updatedAt`) or `purpory remember <key> --verified`.
+- Promote an existing memory with `purpory remember <key> --verified` (sets `status = verified` and refreshes `updatedAt`).
 - Editing the value, source, or kind of a `verified` memory without `--verified` automatically resets it to **`draft`** so unreviewed edits are never mistaken for verified truth.
-- Filter recall strictly to verified memories with `purpory query --verified-only "..."`.
+- Filter recall strictly to verified memories with `purpory query --verified "..."`.
 
 ### Pin Protection (`--pin` / `--unpin` / `--force`)
 - Pin core rules, constraints, or primary theses:
   ```sh
   purpory remember policy.risk.limit --pin
   ```
-- Pinned memories receive a ranking boost in `query` (while strictly respecting `--scope`, `--kind`, `--prefix`, and `--verified-only` filters) and sort first in `remember --list --brief`.
-- Once pinned, **modifying content/source/kind, unpinning (`--unpin`), deleting (`--delete`), or applying a batch (`--batch ... --apply`) that touches a pinned key is rejected unless `--force` is passed**.
-- Non-destructive confirmation (`purpory remember --confirm <key>`) is allowed without `--force`.
+- Pinned memories receive a ranking boost in `query` (respecting `--verified`) and sort first in `remember --list --brief`.
+- Once pinned, **modifying content/source/kind, unpinning (`--unpin`), or deleting (`--delete`) a pinned key is rejected unless `--force` is passed**.
+- Non-destructive promotion (`purpory remember <key> --verified`) is allowed without `--force`.
 
-### Three Universal Logical Relations
-`purpory link` accepts any custom `--relation` string (`related_to` by default),
-and Purpory natively interprets three universal relations across `get` and `query`:
+### Universal Logical Relations
+`purpory link` accepts any custom `--relation` string (`related_to` by default;
+other labels like `depends_on` or `supports` work as standard links), and
+Purpory natively interprets two universal logical relations across `get` and `query`:
 
-1. **`depends_on`** (`A depends_on B`):
-   - Meaning: `A` relies on premise/assumption `B`.
-   - Behavior: Whenever `B.updatedAt > A.updatedAt`, `get A` and `query` mark `A`
-     with `prerequisiteUpdated: true` and `staleDependencies: ["B"]`.
-   - Resolution: Review `A`, update it if needed, or run `purpory remember --confirm A`.
-2. **`contradicts`** (`A contradicts B`, symmetric on read):
+1. **`contradicts`** (`A contradicts B`, symmetric on read):
    - Meaning: `A` and `B` represent opposing evidence, counter-arguments, or conflicting constraints.
    - Behavior: Reading or querying either `A` or `B` directly attaches
      `contradictions: [{key, kind, summary, status}]` so neither side is missed.
-3. **`supersedes`** (`B supersedes A`):
+2. **`supersedes`** (`B supersedes A`):
    - Meaning: Newer memory `B` replaces older memory `A` while keeping `A` for audit/history.
    - Behavior: `get A` and `query` mark `A` with `supersededBy: ["B"]`, and `query`
      applies a steep ranking penalty (`0.15x`) to `A` so `B` consistently surfaces first.

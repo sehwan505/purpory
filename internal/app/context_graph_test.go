@@ -45,7 +45,7 @@ func TestTopicPathsExposeBranches(t *testing.T) {
 		{ID: "knowledge:discovery", Label: "product.discovery", Kind: graph.KindKnowledge, Ref: "product.discovery", Owner: graph.OwnerDurable, State: graph.StateActive},
 	}
 	current := newContextGraph(nil, nil, nodes, nil)
-	branches := current.branches("game.lol", 10)
+	branches := current.branches("game.lol", 10, false)
 	if len(branches) != 2 || branches[0] != "game.lol.items" || branches[1] != "game.lol.play-rule" {
 		t.Fatalf("unexpected topic branches: %#v", branches)
 	}

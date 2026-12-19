@@ -4,7 +4,6 @@ package memory
 import (
 	"crypto/sha256"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"regexp"
 	"strings"
@@ -23,7 +22,6 @@ const (
 	StatusVerified Status = "verified"
 
 	DefaultLinkRelation = "related_to"
-	RelationDependsOn   = "depends_on"
 	RelationContradicts = "contradicts"
 	RelationSupersedes  = "supersedes"
 )
@@ -46,17 +44,16 @@ func (k Kind) NodeKind() string {
 var keyPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]*(\.[A-Za-z0-9][A-Za-z0-9_-]*)*$`)
 
 type Memory struct {
-	ProjectID  string  `json:"projectId"`
-	Key        string  `json:"key"`
-	Kind       Kind    `json:"kind"`
-	Value      *string `json:"value,omitempty"`
-	Source     *string `json:"source,omitempty"`
-	Pinned     bool    `json:"pinned"`
-	Status     Status  `json:"status"`
-	Hash       string  `json:"hash"`
-	CreatedAt  string  `json:"createdAt"`
-	UpdatedAt  string  `json:"updatedAt"`
-	UpdatedSeq int64   `json:"-"`
+	ProjectID string  `json:"projectId"`
+	Key       string  `json:"key"`
+	Kind      Kind    `json:"kind"`
+	Value     *string `json:"value,omitempty"`
+	Source    *string `json:"source,omitempty"`
+	Pinned    bool    `json:"pinned"`
+	Status    Status  `json:"status"`
+	Hash      string  `json:"hash"`
+	CreatedAt string  `json:"createdAt"`
+	UpdatedAt string  `json:"updatedAt"`
 }
 
 type Version struct {
@@ -76,46 +73,6 @@ type Link struct {
 	ToKey     string `json:"toKey"`
 	Relation  string `json:"relation"`
 	CreatedAt string `json:"createdAt,omitempty"`
-}
-
-type BatchChange struct {
-	Key             string  `json:"key"`
-	Kind            Kind    `json:"kind"`
-	Value           *string `json:"value,omitempty"`
-	Source          *string `json:"source,omitempty"`
-	Status          Status  `json:"status,omitempty"`
-	ExpectedHash    *string `json:"expectedHash"`
-	ExpectedHashSet bool    `json:"-"`
-}
-
-func (c *BatchChange) UnmarshalJSON(content []byte) error {
-	type raw BatchChange
-	var value raw
-	if err := json.Unmarshal(content, &value); err != nil {
-		return err
-	}
-	var fields map[string]json.RawMessage
-	if err := json.Unmarshal(content, &fields); err != nil {
-		return err
-	}
-	*c = BatchChange(value)
-	_, c.ExpectedHashSet = fields["expectedHash"]
-	return nil
-}
-
-type BatchItem struct {
-	Key          string  `json:"key"`
-	Action       string  `json:"action"`
-	CurrentHash  *string `json:"currentHash"`
-	ProposedHash string  `json:"proposedHash"`
-	ExpectedHash *string `json:"expectedHash"`
-	VersionID    int64   `json:"versionId,omitempty"`
-}
-
-type BatchResult struct {
-	Applied   bool        `json:"applied"`
-	ProjectID string      `json:"projectId"`
-	Changes   []BatchItem `json:"changes"`
 }
 
 func New(projectID, key string, kind Kind, value, source *string) (Memory, error) {

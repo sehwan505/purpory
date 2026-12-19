@@ -255,18 +255,12 @@ func deleteSearchFTSNode(ctx context.Context, database databaseRunner, projectID
 }
 
 type FTSFilter struct {
-	Scope        string
-	Kind         memory.Kind
-	Prefix       string
+	MemoryOnly   bool
 	VerifiedOnly bool
 }
 
 func (s *Store) SearchFTS(ctx context.Context, projectID, query string, limit int) ([]string, error) {
-	return s.SearchFTSFiltered(ctx, projectID, query, limit, FTSFilter{Scope: "all"})
-}
-
-func (s *Store) SearchFTSScoped(ctx context.Context, projectID, query string, limit int, scope string) ([]string, error) {
-	return s.SearchFTSFiltered(ctx, projectID, query, limit, FTSFilter{Scope: scope})
+	return s.SearchFTSFiltered(ctx, projectID, query, limit, FTSFilter{})
 }
 
 func (s *Store) SearchFTSFiltered(ctx context.Context, projectID, query string, limit int, filter FTSFilter) ([]string, error) {
@@ -302,25 +296,11 @@ func (s *Store) SearchFTSFiltered(ctx context.Context, projectID, query string, 
 }
 
 func (s *Store) searchFTSMatch(ctx context.Context, projectID, match string, limit int, filter FTSFilter) ([]string, error) {
-	prefix := strings.TrimSuffix(strings.TrimSpace(filter.Prefix), ".")
-	memoryFiltered := filter.Kind != "" || prefix != "" || filter.VerifiedOnly
-	scope := strings.TrimSpace(filter.Scope)
-	if scope == "" {
-		scope = "all"
-	}
-	if scope == "ingested" && memoryFiltered {
-		return nil, nil
-	}
-	if scope == "all" && memoryFiltered {
-		scope = "memory"
-	}
-
 	var (
 		queryText string
 		args      []any
 	)
-	switch scope {
-	case "memory":
+	if filter.MemoryOnly || filter.VerifiedOnly {
 		var b strings.Builder
 		b.WriteString(`
 			SELECT search_fts.node_id
@@ -330,14 +310,6 @@ func (s *Store) searchFTSMatch(ctx context.Context, projectID, match string, lim
 			WHERE search_fts.project_id = ? AND n.owner = 'durable' AND search_fts MATCH ?
 		`)
 		args = []any{projectID, match}
-		if filter.Kind != "" {
-			b.WriteString(" AND m.kind = ?")
-			args = append(args, filter.Kind)
-		}
-		if prefix != "" {
-			b.WriteString(" AND (m.key = ? OR m.key LIKE ? ESCAPE '\\')")
-			args = append(args, prefix, escapeLike(prefix)+".%")
-		}
 		if filter.VerifiedOnly {
 			b.WriteString(" AND m.status = ?")
 			args = append(args, memory.StatusVerified)
@@ -345,17 +317,7 @@ func (s *Store) searchFTSMatch(ctx context.Context, projectID, match string, lim
 		b.WriteString(" ORDER BY bm25(search_fts), search_fts.node_id LIMIT ?")
 		args = append(args, limit)
 		queryText = b.String()
-	case "ingested":
-		queryText = `
-			SELECT search_fts.node_id
-			FROM search_fts
-			JOIN nodes n ON n.project_id = search_fts.project_id AND n.id = search_fts.node_id
-			WHERE search_fts.project_id = ? AND n.owner = 'observed' AND search_fts MATCH ?
-			ORDER BY bm25(search_fts), search_fts.node_id
-			LIMIT ?
-		`
-		args = []any{projectID, match, limit}
-	default:
+	} else {
 		queryText = `
 			SELECT node_id FROM search_fts
 			WHERE project_id = ? AND search_fts MATCH ?

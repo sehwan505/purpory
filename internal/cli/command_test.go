@@ -233,24 +233,25 @@ func TestMemoryLifecycleCLI(t *testing.T) {
 	if _, err := service.Remember(ctx, "knowledge.demo", memory.Note, &value, nil); err != nil {
 		t.Fatal(err)
 	}
-	values, err := service.Memories(ctx, "knowledge.demo")
-	if err != nil {
-		t.Fatal(err)
-	}
-	next := "second"
-	changes := []memory.BatchChange{{Key: "knowledge.demo", Kind: memory.Note, Value: &next, ExpectedHash: &values[0].Hash, ExpectedHashSet: true}}
-	encoded, _ := json.Marshal(changes)
 	var output bytes.Buffer
-	if err := runCLI(ctx, service, []string{"remember", "--batch", "-", "--apply"}, bytes.NewReader(encoded), &output); err != nil {
+	if err := runCLI(ctx, service, []string{"remember", "knowledge.demo", "--pin"}, bytes.NewReader(nil), &output); err != nil {
 		t.Fatal(err)
 	}
-	var result memory.BatchResult
-	if err := json.Unmarshal(output.Bytes(), &result); err != nil || !result.Applied {
-		t.Fatalf("batch CLI did not apply: %#v %v", result, err)
+	// Standalone --verified promotes a pinned draft memory without --force.
+	output.Reset()
+	if err := runCLI(ctx, service, []string{"remember", "knowledge.demo", "--verified"}, bytes.NewReader(nil), &output); err != nil {
+		t.Fatalf("standalone --verified on pinned memory failed: %v", err)
+	}
+	if !strings.Contains(output.String(), `"action": "updated"`) {
+		t.Fatalf("unexpected standalone --verified output: %q", output.String())
+	}
+	entry, err := service.Memory(ctx, "knowledge.demo")
+	if err != nil || entry.Status != memory.StatusVerified || !entry.Pinned {
+		t.Fatalf("memory state after standalone --verified: %#v %v", entry, err)
 	}
 	output.Reset()
-	if err := runCLI(ctx, service, []string{"remember", "--confirm", "knowledge.demo"}, bytes.NewReader(nil), &output); err != nil || output.String() != "true\n" {
-		t.Fatalf("confirm CLI failed: %q %v", output.String(), err)
+	if err := runCLI(ctx, service, []string{"remember", "--delete", "knowledge.demo", "--force"}, bytes.NewReader(nil), &output); err != nil || output.String() != "true\n" {
+		t.Fatalf("forced delete CLI failed: %q %v", output.String(), err)
 	}
 }
 
@@ -305,17 +306,15 @@ func TestCLIRejectsMutuallyExclusiveFlagsAndKeepsStdoutClean(t *testing.T) {
 	// Mutually exclusive flag combinations must be rejected.
 	for _, args := range [][]string{
 		{"remember", "--list", "--delete"},
-		{"remember", "--list", "--confirm"},
-		{"remember", "--list", "--batch", "-"},
+		{"remember", "--list", "--verified"},
 		{"remember", "--history", "a.b", "--delete"},
-		{"remember", "--history", "a.b", "--confirm"},
-		{"remember", "--history", "a.b", "--batch", "-"},
+		{"remember", "--history", "a.b", "--verified"},
 		{"link", "--list", "--relation", "supports"},
 		{"link", "--list", "--delete", "a.b", "c.d"},
 		{"remember", "a.b", "--pin", "--unpin"},
-		{"remember", "a.b", "--verified", "--draft", "--value", "x"},
 		{"remember", "--brief"},
 		{"remember", "a.b", "--pin", "--kind", "decision"},
+		{"remember", "a.b", "--delete", "--verified"},
 	} {
 		output.Reset()
 		if err := runCLI(ctx, service, args, strings.NewReader("[]"), &output); err == nil {
@@ -344,13 +343,13 @@ func TestTrustPinBriefAndQueryFilterCLI(t *testing.T) {
 		t.Fatalf("new memory missing [draft] tag in get output: %q", output.String())
 	}
 
-	// Confirm promotes to verified; standalone --pin pins without --force.
+	// Standalone --pin followed by standalone --verified succeeds without --force.
 	output.Reset()
-	if err := runCLI(ctx, service, []string{"remember", "--confirm", "thesis.core"}, bytes.NewReader(nil), &output); err != nil {
+	if err := runCLI(ctx, service, []string{"remember", "thesis.core", "--pin"}, bytes.NewReader(nil), &output); err != nil {
 		t.Fatal(err)
 	}
 	output.Reset()
-	if err := runCLI(ctx, service, []string{"remember", "thesis.core", "--pin"}, bytes.NewReader(nil), &output); err != nil {
+	if err := runCLI(ctx, service, []string{"remember", "thesis.core", "--verified"}, bytes.NewReader(nil), &output); err != nil {
 		t.Fatal(err)
 	}
 	output.Reset()
@@ -361,12 +360,10 @@ func TestTrustPinBriefAndQueryFilterCLI(t *testing.T) {
 		t.Fatalf("pinned/verified tags missing in get output: %q", output.String())
 	}
 
-	// Overwrite, unpin, draft downgrade, and delete without --force must fail with clear guidance.
+	// Overwrite, unpin, and delete without --force must fail with clear guidance.
 	for _, args := range [][]string{
 		{"remember", "thesis.core", "--kind", "decision", "--value", "Changed"},
 		{"remember", "thesis.core", "--unpin"},
-		{"remember", "thesis.core", "--draft"},
-		{"remember", "thesis.core", "--kind", "decision", "--value", "Maintain strong free cash flow.", "--draft"},
 		{"remember", "--delete", "thesis.core"},
 	} {
 		output.Reset()
@@ -387,14 +384,14 @@ func TestTrustPinBriefAndQueryFilterCLI(t *testing.T) {
 		}
 	}
 
-	// Forced --draft demotion succeeds on pinned + verified memory.
+	// Forced overwrite without --verified resets status to draft while preserving pin.
 	output.Reset()
-	if err := runCLI(ctx, service, []string{"remember", "thesis.core", "--draft", "--force"}, bytes.NewReader(nil), &output); err != nil {
-		t.Fatalf("forced --draft failed: %v", err)
+	if err := runCLI(ctx, service, []string{"remember", "thesis.core", "--kind", "decision", "--value", "Draft revision of cash flow rule.", "--force"}, bytes.NewReader(nil), &output); err != nil {
+		t.Fatalf("forced overwrite failed: %v", err)
 	}
 	output.Reset()
-	if err := runCLI(ctx, service, []string{"get", "thesis.core"}, bytes.NewReader(nil), &output); err != nil || !strings.Contains(output.String(), "[draft]") {
-		t.Fatalf("forced --draft did not transition status: %q %v", output.String(), err)
+	if err := runCLI(ctx, service, []string{"get", "thesis.core"}, bytes.NewReader(nil), &output); err != nil || !strings.Contains(output.String(), "[draft]") || !strings.Contains(output.String(), "[pinned]") {
+		t.Fatalf("forced unverified overwrite did not transition to draft+pinned: %q %v", output.String(), err)
 	}
 
 	// Overwrite WITH --force and --verified succeeds.
@@ -435,11 +432,14 @@ func TestTrustPinBriefAndQueryFilterCLI(t *testing.T) {
 	}
 
 	output.Reset()
-	if err := runCLI(ctx, service, []string{"query", "--scope", "memory", "--kind", "decision", "--prefix", "thesis", "--verified-only", "cash flow"}, bytes.NewReader(nil), &output); err != nil {
+	if err := runCLI(ctx, service, []string{"query", "--verified", "cash flow"}, bytes.NewReader(nil), &output); err != nil {
 		t.Fatal(err)
 	}
 	queryOut := output.String()
 	if !strings.Contains(queryOut, "[pinned]") || !strings.Contains(queryOut, "[verified]") || !strings.Contains(queryOut, "contradicts: thesis.risk") {
 		t.Fatalf("query text output missing trust/contradiction details: %q", queryOut)
+	}
+	if strings.Contains(queryOut, "1. thesis.risk") || strings.Contains(queryOut, "2. thesis.risk") {
+		t.Fatalf("draft memory appeared as top-level match in query --verified: %q", queryOut)
 	}
 }

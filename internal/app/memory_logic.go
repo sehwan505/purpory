@@ -4,10 +4,10 @@ import (
 	"context"
 	"sort"
 	"strings"
-	"time"
 	"unicode"
 
 	"github.com/sehwan505/purpory/internal/memory"
+	"github.com/sehwan505/purpory/internal/store"
 )
 
 const (
@@ -37,27 +37,18 @@ type BriefMemory struct {
 }
 
 type memoryLogic struct {
-	PrerequisiteUpdated  bool
-	StaleDependencies    []string
 	Contradictions       []Contradiction
 	SupersededBy         []string
 	SupersededForRanking bool
 }
 
 func analyzeMemoryLogic(entry memory.Memory, links []memory.Link, verifiedOnly bool, lookup func(key string) (memory.Memory, bool)) memoryLogic {
-	staleSet := map[string]bool{}
 	contradictSet := map[string]bool{}
 	supersededSet := map[string]bool{}
 	supersededForRanking := false
 
 	for _, link := range links {
 		switch link.Relation {
-		case memory.RelationDependsOn:
-			if link.FromKey == entry.Key {
-				if dep, ok := lookup(link.ToKey); ok && isPrerequisiteNewer(dep, entry) {
-					staleSet[dep.Key] = true
-				}
-			}
 		case memory.RelationContradicts:
 			if link.FromKey == entry.Key {
 				contradictSet[link.ToKey] = true
@@ -82,10 +73,6 @@ func analyzeMemoryLogic(entry memory.Memory, links []memory.Link, verifiedOnly b
 	}
 
 	var result memoryLogic
-	if len(staleSet) > 0 {
-		result.StaleDependencies = sortedKeys(staleSet)
-		result.PrerequisiteUpdated = true
-	}
 	if len(contradictSet) > 0 {
 		keys := sortedKeys(contradictSet)
 		result.Contradictions = make([]Contradiction, 0, len(keys))
@@ -109,13 +96,6 @@ func analyzeMemoryLogic(entry memory.Memory, links []memory.Link, verifiedOnly b
 	return result
 }
 
-func isPrerequisiteNewer(dep, entry memory.Memory) bool {
-	if dep.UpdatedSeq > 0 || entry.UpdatedSeq > 0 {
-		return dep.UpdatedSeq > entry.UpdatedSeq
-	}
-	return isTimestampNewer(dep.UpdatedAt, entry.UpdatedAt)
-}
-
 func sortedKeys(set map[string]bool) []string {
 	keys := make([]string, 0, len(set))
 	for key := range set {
@@ -123,15 +103,6 @@ func sortedKeys(set map[string]bool) []string {
 	}
 	sort.Strings(keys)
 	return keys
-}
-
-func isTimestampNewer(candidate, baseline string) bool {
-	left, errLeft := time.Parse(time.RFC3339, candidate)
-	right, errRight := time.Parse(time.RFC3339, baseline)
-	if errLeft == nil && errRight == nil {
-		return left.After(right)
-	}
-	return candidate > baseline
 }
 
 func summarizeMemory(entry memory.Memory, maxRunes int) string {
@@ -149,17 +120,9 @@ func summarizeMemory(entry memory.Memory, maxRunes int) string {
 	return clean
 }
 
-func matchesKeyPrefix(key, prefix string) bool {
-	prefix = strings.TrimSuffix(strings.TrimSpace(prefix), ".")
-	if prefix == "" {
-		return true
-	}
-	return key == prefix || strings.HasPrefix(key, prefix+".")
-}
-
 func (s *Service) findSimilarKeys(ctx context.Context, entry memory.Memory) ([]string, error) {
 	ftsQuery := strings.Join(memorySearchParts(entry), " ")
-	ftsIDs, err := s.store.SearchFTSScoped(ctx, s.project.ID, ftsQuery, 13, "memory")
+	ftsIDs, err := s.store.SearchFTSFiltered(ctx, s.project.ID, ftsQuery, 13, store.FTSFilter{MemoryOnly: true})
 	if err != nil {
 		return nil, err
 	}

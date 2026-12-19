@@ -49,3 +49,24 @@ func TestRemovedCommandsHaveNoAliases(t *testing.T) {
 		}
 	}
 }
+
+func TestRemovedFlagsRejected(t *testing.T) {
+	database := filepath.Join(t.TempDir(), "purpory.db")
+	service := openCLIService(t, database, "demo")
+	for _, args := range [][]string{
+		{"remember", "--confirm", "a.b"},
+		{"remember", "--batch", "-"},
+		{"remember", "--batch", "changes.json", "--apply"},
+		{"remember", "--apply", "a.b"},
+		{"remember", "a.b", "--draft"},
+		{"remember", "a.b", "--value", "x", "--draft"},
+		{"query", "--scope", "memory", "test"},
+		{"query", "--kind", "decision", "test"},
+		{"query", "--prefix", "thesis", "test"},
+		{"query", "--verified-only", "test"},
+	} {
+		if err := runCLI(context.Background(), service, args, strings.NewReader("[]"), io.Discard); err == nil {
+			t.Fatalf("removed flag accepted: %q", args)
+		}
+	}
+}

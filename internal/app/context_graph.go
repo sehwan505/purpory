@@ -111,15 +111,16 @@ func (g contextGraph) find(query string) (graph.Node, bool) {
 	return graph.Node{}, false
 }
 
-func (g contextGraph) seeds(query string) []string {
-	return g.seedsFiltered(query, nil)
+func (g contextGraph) isVerifiedMemory(nodeID string) bool {
+	entry, ok := g.memoryByNode[nodeID]
+	return ok && entry.Status == memory.StatusVerified
 }
 
-func (g contextGraph) seedsFiltered(query string, allow func(graph.Node) bool) []string {
+func (g contextGraph) seeds(query string, verifiedOnly bool) []string {
 	query = strings.ToLower(strings.TrimSpace(query))
 	var result []string
 	for _, node := range g.nodes {
-		if allow != nil && !allow(node) {
+		if verifiedOnly && !g.isVerifiedMemory(node.ID) {
 			continue
 		}
 		if query == "" || strings.Contains(strings.ToLower(strings.Join([]string{node.ID, node.Path, node.Label, node.Kind, node.MaterialURI, node.Locator, node.Content}, " ")), query) {
@@ -129,16 +130,12 @@ func (g contextGraph) seedsFiltered(query string, allow func(graph.Node) bool) [
 	return result
 }
 
-func (g contextGraph) branches(prefix string, limit int) []string {
-	return g.branchesFiltered(prefix, limit, nil)
-}
-
-func (g contextGraph) branchesFiltered(prefix string, limit int, allow func(graph.Node) bool) []string {
+func (g contextGraph) branches(prefix string, limit int, verifiedOnly bool) []string {
 	prefix = strings.TrimSuffix(strings.TrimSpace(prefix), ".")
 	seen := map[string]bool{}
 	var result []string
 	for _, node := range g.nodes {
-		if allow != nil && !allow(node) {
+		if verifiedOnly && !g.isVerifiedMemory(node.ID) {
 			continue
 		}
 		path := node.Path
