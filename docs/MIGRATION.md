@@ -5,7 +5,7 @@ Reference implementation: `../purpory-python` at upstream `main`.
 ## Keep
 
 - standalone Go CLI workflows centered on durable memory storage and recall:
-  `project`, `remember` (including version history and atomic batch edits),
+  `project`, `remember` (including version history),
   `get`, `link`, `query`, `embed`, `model`, `maintenance`, and `version`
 - optional explicit local ingestion (`ingest <path>`) for both documents
   (Markdown, text, YAML, JSON) and source code without requiring Git or a

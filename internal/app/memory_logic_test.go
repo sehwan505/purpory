@@ -383,3 +383,68 @@ func TestSupersedesExistenceAndDraftReplacementProtection(t *testing.T) {
 		t.Fatalf("verified supersededBy missing: %#v", afterRes.Matches[1])
 	}
 }
+
+func TestPinnedDraftMemoryProtectedFromDraftSupersedes(t *testing.T) {
+	ctx := context.Background()
+	service := openTestService(t, filepath.Join(t.TempDir(), "pinned-draft-supersedes.db"), "demo")
+
+	v1 := "Pinned draft reserve policy requires 180 day buffer."
+	v2 := "Unverified reserve policy proposal with 30 day buffer."
+	if _, err := service.RememberWithOptions(ctx, "reserve.v1", memory.Decision, &v1, nil, RememberOptions{Pin: true}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := service.RememberWithOptions(ctx, "reserve.v2", memory.Decision, &v2, nil, RememberOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := service.Link(ctx, "reserve.v2", "reserve.v1", memory.RelationSupersedes); err != nil {
+		t.Fatal(err)
+	}
+
+	// Pinned + draft memory must NOT lose pinned boost or be demoted by a draft replacement.
+	beforeRes, err := service.Query(ctx, "reserve policy buffer", 5)
+	if err != nil || len(beforeRes.Matches) < 2 {
+		t.Fatalf("query failed: %#v %v", beforeRes, err)
+	}
+	if beforeRes.Matches[0].Key != "reserve.v1" {
+		t.Fatalf("draft replacement demoted pinned draft memory: got %q first", beforeRes.Matches[0].Key)
+	}
+	if len(beforeRes.Matches[0].SupersededBy) != 1 || beforeRes.Matches[0].SupersededBy[0] != "reserve.v2" {
+		t.Fatalf("expected SupersededBy metadata on pinned draft memory: %#v", beforeRes.Matches[0].SupersededBy)
+	}
+	hasPinned := false
+	for _, sig := range beforeRes.Matches[0].Signals {
+		if sig.Kind == "pinned" {
+			hasPinned = true
+		}
+		if sig.Kind == "superseded" {
+			t.Fatalf("pinned draft memory received superseded penalty from draft replacement: %#v", beforeRes.Matches[0].Signals)
+		}
+	}
+	if !hasPinned {
+		t.Fatalf("pinned draft memory lost pinned signal under draft replacement: %#v", beforeRes.Matches[0].Signals)
+	}
+
+	// Once reserve.v2 is verified, reserve.v1 loses pinned boost, receives superseded penalty, and reserve.v2 ranks first.
+	if res, err := service.RememberWithOptions(ctx, "reserve.v2", "", nil, nil, RememberOptions{Verified: true}); err != nil || res.Action != "updated" {
+		t.Fatalf("verify reserve.v2 failed: %#v %v", res, err)
+	}
+	afterRes, err := service.Query(ctx, "reserve policy buffer", 5)
+	if err != nil || len(afterRes.Matches) < 2 {
+		t.Fatalf("query after verify failed: %#v %v", afterRes, err)
+	}
+	if afterRes.Matches[0].Key != "reserve.v2" || afterRes.Matches[1].Key != "reserve.v1" {
+		t.Fatalf("verified replacement did not rank first over pinned draft: %#v", afterRes.Matches)
+	}
+	hasSuperseded := false
+	for _, sig := range afterRes.Matches[1].Signals {
+		if sig.Kind == "pinned" {
+			t.Fatalf("pinned draft memory kept pinned boost after verified replacement: %#v", afterRes.Matches[1].Signals)
+		}
+		if sig.Kind == "superseded" {
+			hasSuperseded = true
+		}
+	}
+	if !hasSuperseded {
+		t.Fatalf("pinned draft memory missing superseded penalty after verified replacement: %#v", afterRes.Matches[1].Signals)
+	}
+}

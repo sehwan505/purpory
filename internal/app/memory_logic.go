@@ -65,7 +65,7 @@ func analyzeMemoryLogic(entry memory.Memory, links []memory.Link, verifiedOnly b
 					continue
 				}
 				supersededSet[replacement.Key] = true
-				if entry.Status != memory.StatusVerified || replacement.Status == memory.StatusVerified {
+				if (!entry.Pinned && entry.Status != memory.StatusVerified) || replacement.Status == memory.StatusVerified {
 					supersededForRanking = true
 				}
 			}
