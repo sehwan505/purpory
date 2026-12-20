@@ -36,4 +36,25 @@ func TestParseGlobalFlagsBeforeSubcommandAndEqualsSyntax(t *testing.T) {
 	if config.ProjectID != "" || !reflect.DeepEqual(config.Args, []string{"--project", "demo"}) {
 		t.Fatalf("leading -- did not stop parsing: %#v", config)
 	}
+
+	// Global --json before subcommand is extracted without touching subcommand args.
+	config, err = Parse([]string{"--db", database, "--json", "--project", "research", "version"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !config.JSON || config.ProjectID != "research" || !reflect.DeepEqual(config.Args, []string{"version"}) {
+		t.Fatalf("global --json parse mismatch: %#v", config)
+	}
+
+	config, err = Parse([]string{"--json=false", "query", "--json", "hello"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if config.JSON || !reflect.DeepEqual(config.Args, []string{"query", "--json", "hello"}) {
+		t.Fatalf("--json=false parse mismatch: %#v", config)
+	}
+
+	if _, err := Parse([]string{"--json=maybe", "version"}); err == nil {
+		t.Fatal("invalid --json value accepted")
+	}
 }

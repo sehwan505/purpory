@@ -8,11 +8,13 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/sehwan505/purpory/internal/graph"
 	"github.com/sehwan505/purpory/internal/memory"
+	"github.com/sehwan505/purpory/internal/store"
 )
 
 func useEmbeddingServer(t *testing.T) {
@@ -292,5 +294,104 @@ func TestRememberPersistsAndReportsWarningWhenEmbeddingFails(t *testing.T) {
 	stored, err := service.Memory(ctx, "decision.partial")
 	if err != nil || stored.Value == nil || *stored.Value != value {
 		t.Fatalf("persisted memory missing from store: %#v %v", stored, err)
+	}
+}
+
+func TestQueryNoEmbedMakesZeroNetworkCalls(t *testing.T) {
+	var hits atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(response http.ResponseWriter, request *http.Request) {
+		hits.Add(1)
+		http.Error(response, "should never be called", http.StatusInternalServerError)
+	}))
+	t.Cleanup(server.Close)
+	t.Setenv("PURPORY_OLLAMA_URL", server.URL)
+
+	ctx := context.Background()
+	service := openTestService(t, filepath.Join(t.TempDir(), "no-embed.db"), "demo")
+	value := "No-embed fast lexical lookup must bypass network."
+	if _, err := service.Remember(ctx, "ops.fast", memory.Note, &value, nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := service.SelectModel(ctx, "embedding", "unreachable-embed"); err != nil {
+		t.Fatal(err)
+	}
+	nodes, _, err := service.store.Graph(ctx, "demo")
+	if err != nil {
+		t.Fatal(err)
+	}
+	candidate := embeddingCandidates(nodes)[0]
+	if err := service.store.SaveEmbedding(ctx, "demo", candidate.node.ID, candidate.hash, "unreachable-embed", make([]float64, embeddingDimensions)); err != nil {
+		t.Fatal(err)
+	}
+	hits.Store(0)
+
+	result, err := service.QueryWithOptions(ctx, "fast lexical", QueryOptions{Limit: 5, NoEmbed: true})
+	if err != nil || len(result.Matches) != 1 || result.Matches[0].Key != "ops.fast" {
+		t.Fatalf("no-embed query failed: %#v %v", result, err)
+	}
+	if hits.Load() != 0 {
+		t.Fatalf("no-embed query made %d HTTP calls, want 0", hits.Load())
+	}
+	if result.Meta == nil || result.Meta.VectorRequested || result.Meta.VectorUsed || result.Meta.Degraded || len(result.Meta.Warnings) != 0 {
+		t.Fatalf("unexpected query meta for --no-embed: %#v", result.Meta)
+	}
+}
+
+func TestRememberPreservesDecisionIntentNodeAndEmbeddingWithoutKind(t *testing.T) {
+	useEmbeddingServer(t)
+	ctx := context.Background()
+	service := openTestService(t, filepath.Join(t.TempDir(), "preserve-decision.db"), "demo")
+	if _, err := service.SelectModel(ctx, "embedding", "tiny-embed"); err != nil {
+		t.Fatal(err)
+	}
+
+	v1 := "Use SQLite WAL mode."
+	if _, err := service.Remember(ctx, "arch.sqlite", memory.Decision, &v1, nil); err != nil {
+		t.Fatal(err)
+	}
+	v2 := "Use SQLite WAL mode with busy timeout."
+	updated, err := service.RememberWithOptions(ctx, "arch.sqlite", "", &v2, nil, RememberOptions{})
+	if err != nil || updated.EmbeddingStatus != "synced" {
+		t.Fatalf("kind-omitted update failed: %#v %v", updated, err)
+	}
+	got, err := service.Memory(ctx, "arch.sqlite")
+	if err != nil || got.Kind != memory.Decision || *got.Value != v2 {
+		t.Fatalf("decision kind was not preserved: %#v %v", got, err)
+	}
+	embeds, err := service.store.Embeddings(ctx, "demo", "tiny-embed")
+	if err != nil || len(embeds) != 1 || embeds[0].NodeID != graph.ReferenceID(graph.KindIntent, "arch.sqlite") {
+		t.Fatalf("intent embedding identity broken: %#v %v", embeds, err)
+	}
+}
+
+func TestRememberBatchSyncsEmbeddingsAndHandlesPartialFailure(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(response http.ResponseWriter, request *http.Request) {
+		http.Error(response, "embed server down", http.StatusServiceUnavailable)
+	}))
+	t.Cleanup(server.Close)
+	t.Setenv("PURPORY_OLLAMA_URL", server.URL)
+
+	ctx := context.Background()
+	service := openTestService(t, filepath.Join(t.TempDir(), "batch-partial.db"), "demo")
+	if _, err := service.SelectModel(ctx, "embedding", "broken-embed"); err != nil {
+		t.Fatal(err)
+	}
+	v1, v2 := "Batch hypothesis 1", "Batch hypothesis 2"
+	res, err := service.RememberBatch(ctx, []store.BatchOperation{
+		{Key: "exp.one", Kind: memory.Decision, Value: &v1},
+		{Key: "exp.two", Kind: memory.Note, Value: &v2},
+		{Op: "link", FromKey: "exp.one", ToKey: "exp.two", Relation: "depends_on"},
+	}, false)
+	if err != nil {
+		t.Fatalf("RememberBatch returned fatal error on embedding failure: %v", err)
+	}
+	if !res.Persisted || res.Applied != 3 || res.EmbeddingStatus != "failed" || len(res.Warnings) == 0 {
+		t.Fatalf("unexpected BatchResult on partial failure: %#v", res)
+	}
+	if got, err := service.Memory(ctx, "exp.one"); err != nil || *got.Value != v1 {
+		t.Fatalf("batch memory not persisted: %#v %v", got, err)
+	}
+	if links, err := service.Links(ctx, "exp.one"); err != nil || len(links) != 1 {
+		t.Fatalf("batch link not persisted: %#v %v", links, err)
 	}
 }

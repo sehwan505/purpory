@@ -53,7 +53,7 @@ func (s *Store) Projects(ctx context.Context) ([]project.Project, error) {
 		return nil, fmt.Errorf("list projects: %w", err)
 	}
 	defer rows.Close()
-	var values []project.Project
+	values := []project.Project{}
 	for rows.Next() {
 		var value project.Project
 		if err := rows.Scan(&value.ID, &value.Name, &value.Description); err != nil {

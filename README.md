@@ -61,6 +61,16 @@ purpory remember thesis.moat --kind decision \
   --value "Prioritize businesses with recurring cash flow and pricing power." \
   --source "reports/2026-framework.md"
 
+# Read multiline/quoted values cleanly from stdin, or apply atomic NDJSON batches (memories + links)
+cat <<'EOF' | purpory remember thesis.notes --kind note --value-stdin
+Multiline markdown or "quoted" experiment notes without shell escaping.
+EOF
+purpory remember --batch - <<'EOF'
+{"key":"exp.a","kind":"decision","value":"Use WAL mode","verified":true}
+{"key":"exp.b","value":"Keep batch writes atomic"}
+{"op":"link","fromKey":"exp.a","toKey":"exp.b","relation":"depends_on"}
+EOF
+
 # Promote to verified and pin core invariants (protected against overwrite/unpin/delete without --force)
 purpory remember thesis.moat --verified
 purpory remember thesis.moat --pin
@@ -72,19 +82,25 @@ purpory remember checklist.earnings --kind note --verified \
 purpory link checklist.earnings thesis.moat --relation supports
 purpory link --list thesis.moat
 
-# Read a single memory, its links, and trust/logic signals
+# Read a single memory, its links, trust/logic signals, and optional multi-hop lineage (--depth 1-5)
 purpory get thesis.moat
+purpory get thesis.moat --depth 2 --json
 
-# 1-step recall (use --verified to return only verified memories)
+# 1-step recall (--verified, --memory-only, --no-embed for fast offline/lexical lookup)
 purpory query "cash flow margin"
 purpory query --verified "cash flow"
-purpory query --json "cash flow margin"
+purpory query --memory-only --no-embed --json "cash flow margin"
 
-# Compact session-start index, history, and deletion
+# Compact session-start index with filters, history, and deletion
 purpory remember --list --brief
+purpory remember --list --brief --status verified --kind decision --pinned --limit 10
 purpory remember --list
 purpory remember --history thesis.moat
 purpory remember --delete checklist.earnings
+
+# Consistent JSON output across all commands (global or subcommand --json)
+purpory --json version
+purpory version --json
 ```
 
 ### 3. Optional ingestion of documents or source code (`ingest <path>`)

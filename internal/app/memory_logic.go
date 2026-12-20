@@ -20,10 +20,12 @@ const (
 )
 
 type Contradiction struct {
-	Key     string        `json:"key"`
-	Kind    memory.Kind   `json:"kind"`
-	Summary string        `json:"summary"`
-	Status  memory.Status `json:"status"`
+	Key       string        `json:"key"`
+	Kind      memory.Kind   `json:"kind"`
+	Summary   string        `json:"summary"`
+	Status    memory.Status `json:"status"`
+	Source    string        `json:"source,omitempty"`
+	UpdatedAt string        `json:"updatedAt,omitempty"`
 }
 
 type BriefMemory struct {
@@ -81,11 +83,17 @@ func analyzeMemoryLogic(entry memory.Memory, links []memory.Link, verifiedOnly b
 			if !ok {
 				continue
 			}
+			source := ""
+			if other.Source != nil {
+				source = *other.Source
+			}
 			result.Contradictions = append(result.Contradictions, Contradiction{
-				Key:     other.Key,
-				Kind:    other.Kind,
-				Summary: summarizeMemory(other, contradictionMaxRunes),
-				Status:  other.Status,
+				Key:       other.Key,
+				Kind:      other.Kind,
+				Summary:   summarizeMemory(other, contradictionMaxRunes),
+				Status:    other.Status,
+				Source:    source,
+				UpdatedAt: other.UpdatedAt,
 			})
 		}
 	}

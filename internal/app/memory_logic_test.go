@@ -448,3 +448,165 @@ func TestPinnedDraftMemoryProtectedFromDraftSupersedes(t *testing.T) {
 		t.Fatalf("pinned draft memory missing superseded penalty after verified replacement: %#v", afterRes.Matches[1].Signals)
 	}
 }
+
+func TestQueryMatchDeduplicatesMemoryNodeAndSupportsMemoryOnlyFastPath(t *testing.T) {
+	ctx := context.Background()
+	service := openTestService(t, filepath.Join(t.TempDir(), "fast-query.db"), "demo")
+
+	docsDir := t.TempDir()
+	for i := 0; i < 5; i++ {
+		content := fmt.Sprintf("# Doc %d\nLiquidity analysis ingested document %d.\n", i, i)
+		if err := os.WriteFile(filepath.Join(docsDir, fmt.Sprintf("doc-%d.md", i)), []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := service.Ingest(ctx, docsDir); err != nil {
+		t.Fatal(err)
+	}
+
+	val := "Liquidity buffer decision requires 12 months runway."
+	src := "reports/liquidity-2026.md"
+	draftVal := "Liquidity draft experiment for quarter two."
+	if _, err := service.RememberWithOptions(ctx, "thesis.liquidity", memory.Decision, &val, &src, RememberOptions{Verified: true}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := service.RememberWithOptions(ctx, "exp.liquidity", memory.Note, &draftVal, nil, RememberOptions{}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Default query returns both memory and ingested matches; memory match strips duplicate Node.Content & Node.MaterialURI while observed keeps them.
+	allRes, err := service.QueryWithOptions(ctx, "Liquidity", QueryOptions{Limit: 10})
+	if err != nil || len(allRes.Matches) < 3 {
+		t.Fatalf("default query failed: %#v %v", allRes, err)
+	}
+	checkedMem := false
+	checkedObserved := false
+	for _, match := range allRes.Matches {
+		if match.Key == "thesis.liquidity" {
+			checkedMem = true
+			if match.Value != val || match.Source != src {
+				t.Fatalf("memory match lost Value/Source: %#v", match)
+			}
+			if match.Node.Content != "" || match.Node.MaterialURI != "" {
+				t.Fatalf("memory match duplicated Content/MaterialURI on Node: %#v", match.Node)
+			}
+			if match.Node.ID == "" || match.Node.Kind != "intent" || match.Node.Ref != "thesis.liquidity" || match.Node.Owner != "durable" {
+				t.Fatalf("memory match lost Node metadata: %#v", match.Node)
+			}
+		} else if match.Key == "" {
+			if match.Node.MaterialURI == "" {
+				t.Fatalf("observed match lost Node.MaterialURI: %#v", match.Node)
+			}
+			if match.Node.Kind == "knowledge" {
+				checkedObserved = true
+				if match.Node.Content == "" {
+					t.Fatalf("observed knowledge match lost Node.Content: %#v", match.Node)
+				}
+			}
+		}
+	}
+	if !checkedMem || !checkedObserved {
+		t.Fatalf("expected both memory and observed matches: checkedMem=%v checkedObserved=%v", checkedMem, checkedObserved)
+	}
+
+	// --memory-only excludes all observed/ingested nodes and returns both verified & draft memories.
+	memOnly, err := service.QueryWithOptions(ctx, "Liquidity", QueryOptions{Limit: 10, MemoryOnly: true})
+	if err != nil || len(memOnly.Matches) != 2 {
+		t.Fatalf("memory-only query mismatch: %#v %v", memOnly.Matches, err)
+	}
+	for _, match := range memOnly.Matches {
+		if match.Key == "" || match.Node.Owner != "durable" {
+			t.Fatalf("observed node leaked into memory-only query: %#v", match)
+		}
+	}
+
+	// --verified also shares the memory-only fast path and excludes draft & observed nodes.
+	verifiedOnly, err := service.QueryWithOptions(ctx, "Liquidity", QueryOptions{Limit: 10, VerifiedOnly: true})
+	if err != nil || len(verifiedOnly.Matches) != 1 || verifiedOnly.Matches[0].Key != "thesis.liquidity" {
+		t.Fatalf("verified query mismatch: %#v %v", verifiedOnly.Matches, err)
+	}
+}
+
+func TestGetDepthLineageCycleSafetyAndContradictionSourceUpdatedAt(t *testing.T) {
+	ctx := context.Background()
+	service := openTestService(t, filepath.Join(t.TempDir(), "lineage.db"), "demo")
+
+	valA, srcA := "Core thesis A", "docs/a.md"
+	valB, srcB := "Supporting model B", "docs/b.md"
+	valC, srcC := "Replacement assumption C", "docs/c.md"
+	valRisk, srcRisk := "Counter-evidence risk", "docs/risk.md"
+
+	if _, err := service.RememberWithOptions(ctx, "node.a", memory.Decision, &valA, &srcA, RememberOptions{Verified: true, Pin: true}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := service.RememberWithOptions(ctx, "node.b", memory.Note, &valB, &srcB, RememberOptions{Verified: true}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := service.RememberWithOptions(ctx, "node.c", memory.Decision, &valC, &srcC, RememberOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := service.RememberWithOptions(ctx, "node.risk", memory.Note, &valRisk, &srcRisk, RememberOptions{}); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := service.Link(ctx, "node.a", "node.b", "depends_on"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := service.Link(ctx, "node.c", "node.b", memory.RelationSupersedes); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := service.Link(ctx, "node.a", "node.risk", memory.RelationContradicts); err != nil {
+		t.Fatal(err)
+	}
+
+	// Depth 1 preserves exact backward-compatible behavior (no Lineage) and includes contradiction source & updatedAt.
+	d1, err := service.GetWithDepth(ctx, "node.a", 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(d1.Lineage) != 0 {
+		t.Fatalf("depth 1 should not populate Lineage: %#v", d1.Lineage)
+	}
+	if len(d1.Contradictions) != 1 || d1.Contradictions[0].Source != srcRisk || d1.Contradictions[0].UpdatedAt == "" {
+		t.Fatalf("contradiction missing source or updatedAt: %#v", d1.Contradictions)
+	}
+
+	// Depth 2 reaches node.c via node.b at depth 2.
+	d2, err := service.GetWithDepth(ctx, "node.a", 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var foundC *LineageEntry
+	for index := range d2.Lineage {
+		if d2.Lineage[index].Key == "node.c" {
+			foundC = &d2.Lineage[index]
+			break
+		}
+	}
+	if foundC == nil || foundC.Depth != 2 || foundC.ViaRelation != memory.RelationSupersedes || foundC.FromKey != "node.b" || foundC.Source != srcC || foundC.UpdatedAt == "" {
+		t.Fatalf("depth 2 lineage missing node.c details: %#v", d2.Lineage)
+	}
+
+	// Cycle A -> B -> A terminates cleanly without infinite loop or duplicate entries.
+	if _, err := service.Link(ctx, "node.b", "node.a", "related_to"); err != nil {
+		t.Fatal(err)
+	}
+	d5, err := service.GetWithDepth(ctx, "node.a", 5)
+	if err != nil {
+		t.Fatal(err)
+	}
+	seen := map[string]bool{}
+	for _, entry := range d5.Lineage {
+		if entry.Key == "node.a" || seen[entry.Key] {
+			t.Fatalf("cycle produced root or duplicate lineage entry: %#v", d5.Lineage)
+		}
+		seen[entry.Key] = true
+	}
+
+	// Out-of-range depth is rejected.
+	for _, bad := range []int{0, -1, 6} {
+		if _, err := service.GetWithDepth(ctx, "node.a", bad); err == nil {
+			t.Fatalf("invalid depth %d accepted", bad)
+		}
+	}
+}

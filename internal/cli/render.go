@@ -80,8 +80,14 @@ func renderQuery(result product.QueryResult, limit int) string {
 		}
 		for _, contradiction := range match.Contradictions {
 			line := fmt.Sprintf("   contradicts: %s [%s] [%s]", contradiction.Key, contradiction.Kind, contradiction.Status)
+			if contradiction.UpdatedAt != "" {
+				line += " (" + contradiction.UpdatedAt + ")"
+			}
 			if contradiction.Summary != "" {
 				line += " - " + contradiction.Summary
+			}
+			if contradiction.Source != "" {
+				line += " [source: " + oneLine(contradiction.Source) + "]"
 			}
 			lines = append(lines, line)
 		}
@@ -117,8 +123,14 @@ func renderGet(result product.GetResult) string {
 			lines = append(lines, "contradictions:")
 			for _, contradiction := range result.Contradictions {
 				line := fmt.Sprintf("  - %s [%s] [%s]", contradiction.Key, contradiction.Kind, contradiction.Status)
+				if contradiction.UpdatedAt != "" {
+					line += " (" + contradiction.UpdatedAt + ")"
+				}
 				if contradiction.Summary != "" {
 					line += ": " + contradiction.Summary
+				}
+				if contradiction.Source != "" {
+					line += " [source: " + oneLine(contradiction.Source) + "]"
 				}
 				lines = append(lines, line)
 			}
@@ -127,6 +139,26 @@ func renderGet(result product.GetResult) string {
 			lines = append(lines, "links:")
 			for _, link := range result.Links {
 				lines = append(lines, fmt.Sprintf("  - %s --%s--> %s", link.FromKey, link.Relation, link.ToKey))
+			}
+		}
+		if len(result.Lineage) > 0 {
+			lines = append(lines, "lineage:")
+			for _, item := range result.Lineage {
+				itemTags := []string{"[" + string(item.Kind) + "]"}
+				if item.Pinned {
+					itemTags = append(itemTags, "[pinned]")
+				}
+				if item.Status != "" {
+					itemTags = append(itemTags, "["+string(item.Status)+"]")
+				}
+				line := fmt.Sprintf("  - [depth %d] %s %s (via %s from %s)", item.Depth, item.Key, strings.Join(itemTags, " "), item.ViaRelation, item.FromKey)
+				if item.Summary != "" {
+					line += ": " + item.Summary
+				}
+				if item.Source != "" {
+					line += " [source: " + oneLine(item.Source) + "]"
+				}
+				lines = append(lines, line)
 			}
 		}
 		return fitOutput(strings.Join(lines, "\n"), getCharacterBudget)

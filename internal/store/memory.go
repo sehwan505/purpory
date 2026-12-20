@@ -13,11 +13,53 @@ import (
 )
 
 type SaveOptions struct {
-	Force     bool
-	PinSet    bool
-	Pinned    bool
-	StatusSet bool
-	Status    memory.Status
+	Force        bool
+	PinSet       bool
+	Pinned       bool
+	StatusSet    bool
+	Status       memory.Status
+	PreserveKind bool
+}
+
+type MemoryFilter struct {
+	Prefix     string
+	Status     memory.Status
+	Kind       memory.Kind
+	PinnedOnly bool
+	Limit      int
+}
+
+type BatchOperation struct {
+	Op       string      `json:"op,omitempty"`
+	Key      string      `json:"key,omitempty"`
+	Kind     memory.Kind `json:"kind,omitempty"`
+	Value    *string     `json:"value,omitempty"`
+	Source   *string     `json:"source,omitempty"`
+	Verified *bool       `json:"verified,omitempty"`
+	Pin      *bool       `json:"pin,omitempty"`
+	FromKey  string      `json:"fromKey,omitempty"`
+	ToKey    string      `json:"toKey,omitempty"`
+	Relation string      `json:"relation,omitempty"`
+}
+
+type BatchItemResult struct {
+	Op        string `json:"op"`
+	Key       string `json:"key,omitempty"`
+	FromKey   string `json:"fromKey,omitempty"`
+	ToKey     string `json:"toKey,omitempty"`
+	Relation  string `json:"relation,omitempty"`
+	Action    string `json:"action"`
+	VersionID int64  `json:"versionId,omitempty"`
+}
+
+type BatchResult struct {
+	Applied         int               `json:"applied"`
+	Memories        int               `json:"memories"`
+	Links           int               `json:"links"`
+	Results         []BatchItemResult `json:"results"`
+	Persisted       bool              `json:"persisted"`
+	EmbeddingStatus string            `json:"embeddingStatus,omitempty"`
+	Warnings        []string          `json:"warnings,omitempty"`
 }
 
 type pinnedMemoryError struct {
@@ -73,7 +115,135 @@ func (s *Store) SaveMemoryWithOptions(ctx context.Context, value memory.Memory, 
 	return result, nil
 }
 
+func (s *Store) SaveBatch(ctx context.Context, projectID string, ops []BatchOperation, force bool) (BatchResult, []string, error) {
+	if len(ops) == 0 {
+		return BatchResult{}, nil, errors.New("save batch: at least one operation is required")
+	}
+	var (
+		result       BatchResult
+		affectedKeys []string
+	)
+	err := s.withWriteTx(ctx, "save batch", func(conn *sql.Conn) error {
+		result = BatchResult{
+			Results: make([]BatchItemResult, 0, len(ops)),
+		}
+		affectedKeys = nil
+		seenAffected := map[string]bool{}
+
+		for index, item := range ops {
+			line := index + 1
+			opName := strings.TrimSpace(item.Op)
+			if opName == "" {
+				opName = "remember"
+			}
+			switch opName {
+			case "remember":
+				if strings.TrimSpace(item.FromKey) != "" || strings.TrimSpace(item.ToKey) != "" || strings.TrimSpace(item.Relation) != "" {
+					return fmt.Errorf("batch item %d: remember operation cannot set link fields", line)
+				}
+				saveOpts := SaveOptions{
+					Force: force,
+				}
+				if item.Pin != nil {
+					saveOpts.PinSet = true
+					saveOpts.Pinned = *item.Pin
+				}
+				if item.Verified != nil {
+					saveOpts.StatusSet = true
+					if *item.Verified {
+						saveOpts.Status = memory.StatusVerified
+					} else {
+						saveOpts.Status = memory.StatusDraft
+					}
+				}
+				rawKind := memory.Kind(strings.TrimSpace(string(item.Kind)))
+				if item.Value == nil && item.Source == nil && (saveOpts.PinSet || saveOpts.StatusSet) {
+					if rawKind != "" {
+						return fmt.Errorf("batch item %d: remember requires value or source when setting kind", line)
+					}
+					saved, err := updateMemoryMetadata(ctx, conn, projectID, item.Key, saveOpts)
+					if err != nil {
+						return fmt.Errorf("batch item %d: %w", line, err)
+					}
+					validatedKey, _ := memory.ValidateKey(item.Key)
+					result.Memories++
+					result.Results = append(result.Results, BatchItemResult{
+						Op:     "remember",
+						Key:    validatedKey,
+						Action: saved.Action,
+					})
+					continue
+				}
+				kind := rawKind
+				if kind == "" {
+					kind = memory.Note
+					saveOpts.PreserveKind = true
+				}
+				entry, err := memory.New(projectID, item.Key, kind, item.Value, item.Source)
+				if err != nil {
+					return fmt.Errorf("batch item %d: %w", line, err)
+				}
+				saved, err := saveMemory(ctx, conn, entry, saveOpts)
+				if err != nil {
+					return fmt.Errorf("batch item %d: %w", line, err)
+				}
+				if saved.Action == "created" || saved.VersionID > 0 {
+					if !seenAffected[entry.Key] {
+						seenAffected[entry.Key] = true
+						affectedKeys = append(affectedKeys, entry.Key)
+					}
+				}
+				result.Memories++
+				result.Results = append(result.Results, BatchItemResult{
+					Op:        "remember",
+					Key:       entry.Key,
+					Action:    saved.Action,
+					VersionID: saved.VersionID,
+				})
+			case "link":
+				if strings.TrimSpace(item.Key) != "" || item.Value != nil || item.Source != nil || strings.TrimSpace(string(item.Kind)) != "" || item.Verified != nil || item.Pin != nil {
+					return fmt.Errorf("batch item %d: link operation cannot set remember fields", line)
+				}
+				linked, err := saveLink(ctx, conn, projectID, item.FromKey, item.ToKey, item.Relation)
+				if err != nil {
+					return fmt.Errorf("batch item %d: %w", line, err)
+				}
+				result.Links++
+				result.Results = append(result.Results, BatchItemResult{
+					Op:       "link",
+					FromKey:  linked.FromKey,
+					ToKey:    linked.ToKey,
+					Relation: linked.Relation,
+					Action:   "linked",
+				})
+			default:
+				return fmt.Errorf("batch item %d: unsupported op %q", line, opName)
+			}
+		}
+		result.Applied = len(result.Results)
+		return nil
+	})
+	if err != nil {
+		return BatchResult{}, nil, err
+	}
+	result.Persisted = true
+	return result, affectedKeys, nil
+}
+
 func (s *Store) UpdateMemoryMetadata(ctx context.Context, projectID, key string, opts SaveOptions) (SaveResult, error) {
+	var result SaveResult
+	err := s.withWriteTx(ctx, "update memory", func(conn *sql.Conn) error {
+		var err error
+		result, err = updateMemoryMetadata(ctx, conn, projectID, key, opts)
+		return err
+	})
+	if err != nil {
+		return SaveResult{}, err
+	}
+	return result, nil
+}
+
+func updateMemoryMetadata(ctx context.Context, database databaseRunner, projectID, key string, opts SaveOptions) (SaveResult, error) {
 	key, err := memory.ValidateKey(key)
 	if err != nil {
 		return SaveResult{}, err
@@ -88,48 +258,39 @@ func (s *Store) UpdateMemoryMetadata(ctx context.Context, projectID, key string,
 		}
 		opts.Status = status
 	}
-	var result SaveResult
-	err = s.withWriteTx(ctx, "update memory", func(conn *sql.Conn) error {
-		var pinnedInt int
-		var statusRaw string
-		err := conn.QueryRowContext(ctx,
-			"SELECT pinned, status FROM memories WHERE project_id = ? AND key = ?",
-			projectID, key,
-		).Scan(&pinnedInt, &statusRaw)
-		if errors.Is(err, sql.ErrNoRows) {
-			return fmt.Errorf("load memory %q: %w", key, sql.ErrNoRows)
-		}
-		if err != nil {
-			return fmt.Errorf("update memory: load current: %w", err)
-		}
-		currentPinned := pinnedInt != 0
-		currentStatus := memory.Status(statusRaw)
-		if blocksPinnedMutation(currentPinned, currentStatus, opts, false) {
-			return pinnedMemoryError{key: key}
-		}
-		nextPinned := currentPinned
-		if opts.PinSet {
-			nextPinned = opts.Pinned
-		}
-		nextStatus := currentStatus
-		if opts.StatusSet {
-			nextStatus = opts.Status
-		}
-		confirming := opts.StatusSet && opts.Status == memory.StatusVerified
-		if nextPinned == currentPinned && nextStatus == currentStatus && !confirming {
-			result = SaveResult{Action: "unchanged", Persisted: true}
-			return nil
-		}
-		if err := updateMemoryMetadataRow(ctx, conn, projectID, key, nextPinned, nextStatus, confirming); err != nil {
-			return fmt.Errorf("update memory: %w", err)
-		}
-		result = SaveResult{Action: "updated", Persisted: true}
-		return nil
-	})
-	if err != nil {
-		return SaveResult{}, err
+	var pinnedInt int
+	var statusRaw string
+	err = database.QueryRowContext(ctx,
+		"SELECT pinned, status FROM memories WHERE project_id = ? AND key = ?",
+		projectID, key,
+	).Scan(&pinnedInt, &statusRaw)
+	if errors.Is(err, sql.ErrNoRows) {
+		return SaveResult{}, fmt.Errorf("load memory %q: %w", key, sql.ErrNoRows)
 	}
-	return result, nil
+	if err != nil {
+		return SaveResult{}, fmt.Errorf("update memory: load current: %w", err)
+	}
+	currentPinned := pinnedInt != 0
+	currentStatus := memory.Status(statusRaw)
+	if blocksPinnedMutation(currentPinned, currentStatus, opts, false) {
+		return SaveResult{}, pinnedMemoryError{key: key}
+	}
+	nextPinned := currentPinned
+	if opts.PinSet {
+		nextPinned = opts.Pinned
+	}
+	nextStatus := currentStatus
+	if opts.StatusSet {
+		nextStatus = opts.Status
+	}
+	confirming := opts.StatusSet && opts.Status == memory.StatusVerified
+	if nextPinned == currentPinned && nextStatus == currentStatus && !confirming {
+		return SaveResult{Action: "unchanged", Persisted: true}, nil
+	}
+	if err := updateMemoryMetadataRow(ctx, database, projectID, key, nextPinned, nextStatus, confirming); err != nil {
+		return SaveResult{}, fmt.Errorf("update memory: %w", err)
+	}
+	return SaveResult{Action: "updated", Persisted: true}, nil
 }
 
 type databaseRunner interface {
@@ -184,6 +345,19 @@ func saveMemory(ctx context.Context, database databaseRunner, value memory.Memor
 		return SaveResult{}, fmt.Errorf("save memory: load current: %w", err)
 	}
 
+	if exists && opts.PreserveKind && currentKind != "" {
+		preservedKind := memory.Kind(currentKind)
+		if preservedKind != value.Kind {
+			rebuilt, err := memory.New(value.ProjectID, value.Key, preservedKind, value.Value, value.Source)
+			if err != nil {
+				return SaveResult{}, err
+			}
+			rebuilt.Pinned = value.Pinned
+			rebuilt.Status = value.Status
+			value = rebuilt
+		}
+	}
+
 	var nextPinned bool
 	var nextStatus memory.Status
 	if !exists {
@@ -219,12 +393,12 @@ func saveMemory(ctx context.Context, database databaseRunner, value memory.Memor
 			}
 			confirming := opts.StatusSet && opts.Status == memory.StatusVerified
 			if nextPinned == currentPinned && nextStatus == currentStatus && !confirming {
-				return SaveResult{Action: "unchanged"}, nil
+				return SaveResult{Action: "unchanged", Kind: value.Kind}, nil
 			}
 			if err := updateMemoryMetadataRow(ctx, database, value.ProjectID, value.Key, nextPinned, nextStatus, confirming); err != nil {
 				return SaveResult{}, fmt.Errorf("save memory: update metadata: %w", err)
 			}
-			return SaveResult{Action: "updated"}, nil
+			return SaveResult{Action: "updated", Kind: value.Kind}, nil
 		}
 	}
 
@@ -268,7 +442,7 @@ func saveMemory(ctx context.Context, database databaseRunner, value memory.Memor
 	if err != nil {
 		return SaveResult{}, fmt.Errorf("save memory: version ID: %w", err)
 	}
-	return SaveResult{Action: action, VersionID: versionID}, nil
+	return SaveResult{Action: action, VersionID: versionID, Kind: value.Kind}, nil
 }
 
 func upsertMemoryNode(ctx context.Context, database databaseRunner, value memory.Memory) error {
@@ -324,7 +498,7 @@ func (s *Store) MemoryVersions(ctx context.Context, projectID, key string) ([]me
 		return nil, fmt.Errorf("list memory versions: %w", err)
 	}
 	defer rows.Close()
-	var versions []memory.Version
+	versions := []memory.Version{}
 	for rows.Next() {
 		var version memory.Version
 		var pinnedInt int
@@ -340,7 +514,11 @@ func (s *Store) MemoryVersions(ctx context.Context, projectID, key string) ([]me
 }
 
 func (s *Store) Memories(ctx context.Context, projectID, prefix string) ([]memory.Memory, error) {
-	prefix = strings.TrimSuffix(strings.TrimSpace(prefix), ".")
+	return s.MemoriesFiltered(ctx, projectID, MemoryFilter{Prefix: prefix})
+}
+
+func (s *Store) MemoriesFiltered(ctx context.Context, projectID string, filter MemoryFilter) ([]memory.Memory, error) {
+	prefix := strings.TrimSuffix(strings.TrimSpace(filter.Prefix), ".")
 	query := `
 		SELECT project_id, key, kind, value, source, pinned, status, content_hash, created_at, updated_at
 		FROM memories WHERE project_id = ?`
@@ -349,7 +527,29 @@ func (s *Store) Memories(ctx context.Context, projectID, prefix string) ([]memor
 		query += " AND (key = ? OR key LIKE ? ESCAPE '\\')"
 		args = append(args, prefix, escapeLike(prefix)+".%")
 	}
+	if status := memory.Status(strings.TrimSpace(string(filter.Status))); status != "" {
+		validated, err := memory.ValidateStatus(status)
+		if err != nil {
+			return nil, err
+		}
+		query += " AND status = ?"
+		args = append(args, validated)
+	}
+	if kind := memory.Kind(strings.TrimSpace(string(filter.Kind))); kind != "" {
+		if kind != memory.Note && kind != memory.Decision && kind != memory.Reference {
+			return nil, errors.New("validate memory: unsupported kind")
+		}
+		query += " AND kind = ?"
+		args = append(args, kind)
+	}
+	if filter.PinnedOnly {
+		query += " AND pinned = 1"
+	}
 	query += " ORDER BY key"
+	if filter.Limit > 0 {
+		query += " LIMIT ?"
+		args = append(args, filter.Limit)
+	}
 	rows, err := s.db.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, fmt.Errorf("list memories: %w", err)
@@ -360,7 +560,7 @@ func (s *Store) Memories(ctx context.Context, projectID, prefix string) ([]memor
 
 func (s *Store) MemoriesByKeys(ctx context.Context, projectID string, keys []string) ([]memory.Memory, error) {
 	if len(keys) == 0 {
-		return nil, nil
+		return []memory.Memory{}, nil
 	}
 	placeholders := make([]string, len(keys))
 	args := make([]any, 0, len(keys)+1)
@@ -383,7 +583,7 @@ func (s *Store) MemoriesByKeys(ctx context.Context, projectID string, keys []str
 }
 
 func scanMemories(rows *sql.Rows, op string) ([]memory.Memory, error) {
-	var values []memory.Memory
+	values := []memory.Memory{}
 	for rows.Next() {
 		var value memory.Memory
 		var pinnedInt int

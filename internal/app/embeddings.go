@@ -90,28 +90,19 @@ func (s *Service) SyncEmbeddings(ctx context.Context, limit int) (EmbeddingSyncR
 	return EmbeddingSyncResult{Provider: selected.Provider, Model: selected.Model, Embedded: embedded, Current: current}, err
 }
 
-func (s *Service) syncNodeEmbeddings(ctx context.Context, nodeIDs []string) (string, error) {
+func (s *Service) syncMemoryEmbeddings(ctx context.Context, entries []memory.Memory) (string, error) {
 	selected, err := s.embeddingModel(ctx)
 	if err != nil {
 		return "failed", err
 	}
-	if selected.Model == "" || selected.Source == "default" || len(nodeIDs) == 0 {
+	if selected.Model == "" || selected.Source == "default" || len(entries) == 0 {
 		return "skipped", nil
 	}
-	wanted := map[string]bool{}
-	for _, id := range nodeIDs {
-		wanted[id] = true
+	nodes := make([]graph.Node, len(entries))
+	for index, entry := range entries {
+		nodes[index] = memoryGraphNode(entry)
 	}
-	nodes, _, err := s.store.Graph(ctx, s.project.ID)
-	if err != nil {
-		return "failed", err
-	}
-	var candidates []embeddingCandidate
-	for _, candidate := range embeddingCandidates(nodes) {
-		if wanted[candidate.node.ID] {
-			candidates = append(candidates, candidate)
-		}
-	}
+	candidates := embeddingCandidates(nodes)
 	if _, _, err := s.syncEmbeddingCandidates(ctx, selected, candidates, 0); err != nil {
 		return "failed", err
 	}

@@ -516,3 +516,327 @@ func TestQueryCLIRendersDegradedWarningInTextAndJSON(t *testing.T) {
 		t.Fatalf("query JSON meta missing degraded telemetry: %#v", parsed.Meta)
 	}
 }
+
+func TestRememberValueStdinBatchListFiltersKindPreservationAndDeleteHistoryCLI(t *testing.T) {
+	ctx := context.Background()
+	service := openCLIService(t, filepath.Join(t.TempDir(), "wave3-cli.db"), "demo")
+
+	// 1. --value-stdin handles multiline markdown/JSON/quotes cleanly.
+	multiline := "# Experiment\n{\"alpha\": \"quoted 'value'\"}\nLine 3"
+	var output bytes.Buffer
+	if err := runCLI(ctx, service, []string{"remember", "exp.stdin", "--kind", "decision", "--value-stdin"}, strings.NewReader(multiline), &output); err != nil {
+		t.Fatalf("--value-stdin failed: %v", err)
+	}
+	got, err := service.Memory(ctx, "exp.stdin")
+	if err != nil || got.Kind != memory.Decision || got.Value == nil || *got.Value != multiline {
+		t.Fatalf("--value-stdin content mismatch: %#v %v", got, err)
+	}
+
+	// Mutual exclusion: --value and --value-stdin rejected; whitespace-only stdin rejected.
+	for _, tc := range []struct {
+		args  []string
+		stdin string
+	}{
+		{[]string{"remember", "exp.stdin", "--value", "a", "--value-stdin"}, "b"},
+		{[]string{"remember", "exp.empty", "--value-stdin"}, "   \n\t  "},
+		{[]string{"remember", "exp.stdin", "--status", "verified"}, ""},
+		{[]string{"remember", "exp.stdin", "--pinned"}, ""},
+		{[]string{"remember", "exp.stdin", "--limit", "5"}, ""},
+		{[]string{"remember", "--list", "--limit", "0"}, ""},
+		{[]string{"remember", "--list", "--status", "bogus"}, ""},
+		{[]string{"remember", "--batch", "-", "extra.key"}, `{"key":"a.b","value":"x"}`},
+	} {
+		output.Reset()
+		if err := runCLI(ctx, service, tc.args, strings.NewReader(tc.stdin), &output); err == nil {
+			t.Fatalf("invalid flag combo accepted: %v", tc.args)
+		}
+	}
+
+	// 2. Updating existing decision without --kind preserves decision kind.
+	output.Reset()
+	if err := runCLI(ctx, service, []string{"remember", "exp.stdin", "--value", "Updated without kind"}, bytes.NewReader(nil), &output); err != nil {
+		t.Fatalf("update without --kind failed: %v", err)
+	}
+	got, err = service.Memory(ctx, "exp.stdin")
+	if err != nil || got.Kind != memory.Decision || *got.Value != "Updated without kind" {
+		t.Fatalf("decision kind demoted on update without --kind: %#v %v", got, err)
+	}
+
+	// 3. Delete clears history (`[]`) and key reuse records only 1 version.
+	output.Reset()
+	if err := runCLI(ctx, service, []string{"remember", "--delete", "exp.stdin"}, bytes.NewReader(nil), &output); err != nil {
+		t.Fatalf("delete failed: %v", err)
+	}
+	output.Reset()
+	if err := runCLI(ctx, service, []string{"remember", "--history", "exp.stdin"}, bytes.NewReader(nil), &output); err != nil {
+		t.Fatalf("history after delete failed: %v", err)
+	}
+	if strings.TrimSpace(output.String()) != "[]" {
+		t.Fatalf("expected [] for deleted key history, got %q", output.String())
+	}
+	output.Reset()
+	if err := runCLI(ctx, service, []string{"remember", "exp.stdin", "--kind", "decision", "--value", "Fresh reuse"}, bytes.NewReader(nil), &output); err != nil {
+		t.Fatalf("reuse key failed: %v", err)
+	}
+	output.Reset()
+	if err := runCLI(ctx, service, []string{"remember", "--history", "exp.stdin"}, bytes.NewReader(nil), &output); err != nil {
+		t.Fatalf("history after reuse failed: %v", err)
+	}
+	var versions []memory.Version
+	if err := json.Unmarshal(output.Bytes(), &versions); err != nil || len(versions) != 1 || *versions[0].Value != "Fresh reuse" {
+		t.Fatalf("reused key history unexpected: %#v %v", versions, err)
+	}
+
+	// 4. --batch from stdin and from file path, including pin protection and --force.
+	ndjson := strings.Join([]string{
+		`{"key":"batch.core","kind":"decision","value":"Core invariant","source":"docs/core.md","verified":true,"pin":true}`,
+		`{"op":"remember","key":"batch.note","kind":"note","value":"Draft note"}`,
+		`{"op":"remember","key":"batch.ref","kind":"reference","source":"https://example.com/spec","verified":true}`,
+		`{"op":"link","fromKey":"batch.core","toKey":"batch.note","relation":"depends_on"}`,
+	}, "\n") + "\n"
+	output.Reset()
+	if err := runCLI(ctx, service, []string{"remember", "--batch", "-"}, strings.NewReader(ndjson), &output); err != nil {
+		t.Fatalf("remember --batch - failed: %v", err)
+	}
+	var batchRes store.BatchResult
+	if err := json.Unmarshal(output.Bytes(), &batchRes); err != nil || !batchRes.Persisted || batchRes.Applied != 4 || batchRes.Memories != 3 || batchRes.Links != 1 {
+		t.Fatalf("unexpected batch result: %#v %v", batchRes, err)
+	}
+
+	// File-based batch trying to mutate pinned key without --force fails atomically.
+	batchFile := filepath.Join(t.TempDir(), "ops.jsonl")
+	if err := os.WriteFile(batchFile, []byte("{\"key\":\"batch.temp\",\"value\":\"should rollback\"}\n{\"key\":\"batch.core\",\"value\":\"unauthorized\"}\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	output.Reset()
+	if err := runCLI(ctx, service, []string{"remember", "--batch", batchFile}, bytes.NewReader(nil), &output); err == nil || !strings.Contains(err.Error(), "--force") {
+		t.Fatalf("expected --force error for pinned batch update, got %v", err)
+	}
+	if _, err := service.Memory(ctx, "batch.temp"); err == nil {
+		t.Fatal("failed file batch did not roll back earlier item")
+	}
+
+	// With --force, file batch succeeds and preserves decision kind on batch.core.
+	output.Reset()
+	if err := runCLI(ctx, service, []string{"remember", "--batch", batchFile, "--force"}, bytes.NewReader(nil), &output); err != nil {
+		t.Fatalf("forced file batch failed: %v", err)
+	}
+	if core, err := service.Memory(ctx, "batch.core"); err != nil || core.Kind != memory.Decision || *core.Value != "unauthorized" {
+		t.Fatalf("forced batch did not update/preserve kind: %#v %v", core, err)
+	}
+
+	// 5. --list filters (--status, --kind, --pinned, --limit) in both normal and --brief modes.
+	output.Reset()
+	if err := runCLI(ctx, service, []string{"remember", "--list", "--status", "verified", "--kind", "reference"}, bytes.NewReader(nil), &output); err != nil {
+		t.Fatalf("filtered --list failed: %v", err)
+	}
+	var filteredMems []memory.Memory
+	if err := json.Unmarshal(output.Bytes(), &filteredMems); err != nil || len(filteredMems) != 1 || filteredMems[0].Key != "batch.ref" {
+		t.Fatalf("filtered --list mismatch: %#v %v", filteredMems, err)
+	}
+
+	output.Reset()
+	if err := runCLI(ctx, service, []string{"remember", "--list", "--brief", "--json", "--pinned", "--limit", "1"}, bytes.NewReader(nil), &output); err != nil {
+		t.Fatalf("filtered --list --brief --json failed: %v", err)
+	}
+	var briefPinned []product.BriefMemory
+	if err := json.Unmarshal(output.Bytes(), &briefPinned); err != nil || len(briefPinned) != 1 || briefPinned[0].Key != "batch.core" {
+		t.Fatalf("filtered --list --brief mismatch: %#v %v", briefPinned, err)
+	}
+}
+
+func TestGetDepthAndQueryFastFlagsCLI(t *testing.T) {
+	ctx := context.Background()
+	service := openCLIService(t, filepath.Join(t.TempDir(), "wave3-query-get.db"), "demo")
+
+	docsDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(docsDir, "guide.md"), []byte("# Margin\nMargin ingested note.\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := service.Ingest(ctx, docsDir); err != nil {
+		t.Fatal(err)
+	}
+
+	vA, sA := "Margin target 70 percent", "reports/q1.md"
+	vB, sB := "Blackwell ramp assumption", "reports/q2.md"
+	vC, sC := "Supply chain lead time", "reports/q3.md"
+	vRisk, sRisk := "Pricing pressure risk", "reports/risk.md"
+	if _, err := service.RememberWithOptions(ctx, "chain.a", memory.Decision, &vA, &sA, product.RememberOptions{Verified: true}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := service.RememberWithOptions(ctx, "chain.b", memory.Note, &vB, &sB, product.RememberOptions{Verified: true}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := service.RememberWithOptions(ctx, "chain.c", memory.Note, &vC, &sC, product.RememberOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := service.RememberWithOptions(ctx, "chain.risk", memory.Note, &vRisk, &sRisk, product.RememberOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := service.Link(ctx, "chain.a", "chain.b", "depends_on"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := service.Link(ctx, "chain.b", "chain.c", "depends_on"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := service.Link(ctx, "chain.a", "chain.risk", memory.RelationContradicts); err != nil {
+		t.Fatal(err)
+	}
+
+	// get --depth 2 text & JSON include lineage depth 2 and contradiction source/updatedAt.
+	var output bytes.Buffer
+	if err := runCLI(ctx, service, []string{"get", "chain.a", "--depth", "2"}, bytes.NewReader(nil), &output); err != nil {
+		t.Fatalf("get --depth 2 text failed: %v", err)
+	}
+	text := output.String()
+	if !strings.Contains(text, "lineage:") || !strings.Contains(text, "[depth 2] chain.c") || !strings.Contains(text, "[source: reports/risk.md]") {
+		t.Fatalf("get --depth 2 text missing lineage or contradiction source: %q", text)
+	}
+
+	output.Reset()
+	if err := runCLI(ctx, service, []string{"get", "chain.a", "--depth", "2", "--json"}, bytes.NewReader(nil), &output); err != nil {
+		t.Fatalf("get --depth 2 --json failed: %v", err)
+	}
+	var getRes product.GetResult
+	if err := json.Unmarshal(output.Bytes(), &getRes); err != nil || len(getRes.Lineage) != 3 || len(getRes.Contradictions) != 1 || getRes.Contradictions[0].Source != sRisk || getRes.Contradictions[0].UpdatedAt == "" {
+		t.Fatalf("get --depth 2 --json mismatch: %#v %v", getRes, err)
+	}
+
+	// query --memory-only --no-embed --json skips ingested doc and strips duplicated node.content/node.materialUri.
+	output.Reset()
+	if err := runCLI(ctx, service, []string{"query", "--memory-only", "--no-embed", "--json", "Margin"}, bytes.NewReader(nil), &output); err != nil {
+		t.Fatalf("query --memory-only --no-embed failed: %v", err)
+	}
+	var rawQuery map[string]any
+	if err := json.Unmarshal(output.Bytes(), &rawQuery); err != nil {
+		t.Fatal(err)
+	}
+	var parsed product.QueryResult
+	if err := json.Unmarshal(output.Bytes(), &parsed); err != nil || len(parsed.Matches) == 0 || parsed.Matches[0].Key != "chain.a" {
+		t.Fatalf("query --memory-only result unexpected: %#v %v", parsed, err)
+	}
+	for _, match := range parsed.Matches {
+		if match.Key == "" {
+			t.Fatalf("ingested doc leaked into query --memory-only: %#v", match)
+		}
+		if match.Node.Content != "" || match.Node.MaterialURI != "" {
+			t.Fatalf("memory match duplicated Node.Content/MaterialURI: %#v", match.Node)
+		}
+	}
+	if parsed.Meta == nil || parsed.Meta.VectorRequested || parsed.Meta.VectorUsed || parsed.Meta.Degraded {
+		t.Fatalf("unexpected meta for --no-embed: %#v", parsed.Meta)
+	}
+}
+
+func TestGlobalAndSubcommandJSONConsistencyAndEmptyArrays(t *testing.T) {
+	database := filepath.Join(t.TempDir(), "json-consistency.db")
+	docsDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(docsDir, "note.md"), []byte("# Title\nBody text.\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	runJSON := func(args ...string) []byte {
+		t.Helper()
+		var out, errOut bytes.Buffer
+		code := Run(args, strings.NewReader(""), &out, &errOut)
+		if code != 0 {
+			t.Fatalf("command %v failed (code=%d): stderr=%q stdout=%q", args, code, errOut.String(), out.String())
+		}
+		if !json.Valid(out.Bytes()) {
+			t.Fatalf("command %v did not emit valid JSON: %q", args, out.String())
+		}
+		return out.Bytes()
+	}
+
+	// Empty project list must return [] not null.
+	emptyProjBytes := runJSON("--db", database, "project", "list", "--json")
+	if strings.Contains(string(emptyProjBytes), `"projects": null`) || !strings.Contains(string(emptyProjBytes), `"projects": []`) {
+		t.Fatalf("empty project list did not serialize []: %s", emptyProjBytes)
+	}
+
+	// version default is plain text; version --json and --json version output {"version":"..."}.
+	var vOut, vErr bytes.Buffer
+	if code := Run([]string{"--db", database, "version"}, strings.NewReader(""), &vOut, &vErr); code != 0 || strings.TrimSpace(vOut.String()) != product.Version {
+		t.Fatalf("plain version changed: code=%d out=%q err=%q", code, vOut.String(), vErr.String())
+	}
+	for _, args := range [][]string{
+		{"--db", database, "version", "--json"},
+		{"--db", database, "--json", "version"},
+	} {
+		var ver struct {
+			Version string `json:"version"`
+		}
+		raw := runJSON(args...)
+		if err := json.Unmarshal(raw, &ver); err != nil || ver.Version != product.Version {
+			t.Fatalf("version JSON mismatch for %v: %s", args, raw)
+		}
+	}
+
+	// All commands accept both global --json and subcommand --json.
+	runJSON("--db", database, "--json", "project", "add", "demo", "--name", "Demo")
+	runJSON("--db", database, "project", "--json", "list")
+	runJSON("--db", database, "project", "use", "demo", "--json")
+
+	// Empty remember --list and --history must return [] not null.
+	if got := strings.TrimSpace(string(runJSON("--db", database, "--project", "demo", "remember", "--list", "--json"))); got != "[]" {
+		t.Fatalf("empty remember --list = %q, want []", got)
+	}
+	if got := strings.TrimSpace(string(runJSON("--db", database, "--project", "demo", "remember", "--history", "missing.key", "--json"))); got != "[]" {
+		t.Fatalf("empty remember --history = %q, want []", got)
+	}
+
+	runJSON("--db", database, "--project", "demo", "remember", "alpha.one", "--value", "Alpha value", "--json")
+	runJSON("--db", database, "--project", "demo", "--json", "remember", "alpha.two", "--value", "Beta value")
+	runJSON("--db", database, "--project", "demo", "--json", "remember", "--list", "--brief")
+	runJSON("--db", database, "--project", "demo", "--json", "get", "alpha.one")
+	runJSON("--db", database, "--project", "demo", "get", "alpha.one", "--json")
+	runJSON("--db", database, "--project", "demo", "--json", "link", "alpha.one", "alpha.two", "--relation", "supports")
+	runJSON("--db", database, "--project", "demo", "--json", "link", "--list", "alpha.one")
+	runJSON("--db", database, "--project", "demo", "link", "--delete", "alpha.one", "alpha.two", "--json")
+	runJSON("--db", database, "--project", "demo", "--json", "query", "Alpha")
+	runJSON("--db", database, "--project", "demo", "--json", "ingest", docsDir)
+	runJSON("--db", database, "--project", "demo", "embed", "status", "--json")
+	runJSON("--db", database, "--project", "demo", "--json", "embed", "status")
+	runJSON("--db", database, "model", "status", "--json")
+	runJSON("--db", database, "--json", "model", "status")
+	runJSON("--db", database, "model", "--json", "provider", "status")
+	runJSON("--db", database, "model", "provider", "status", "--json")
+	runJSON("--db", database, "model", "select", "embedding", "openai", "text-embedding-3-small", "--json")
+	runJSON("--db", database, "maintenance", "--json")
+	runJSON("--db", database, "--json", "maintenance")
+	runJSON("--db", database, "project", "remove", "demo", "--json")
+}
+
+func TestRememberBatchCLIReturnsPersistedJSONWhenEmbeddingFails(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(response http.ResponseWriter, request *http.Request) {
+		http.Error(response, "embed backend down", http.StatusInternalServerError)
+	}))
+	defer server.Close()
+	t.Setenv("PURPORY_OLLAMA_URL", server.URL)
+
+	database := filepath.Join(t.TempDir(), "batch-cli-partial.db")
+	var output, errorOutput bytes.Buffer
+	if code := Run([]string{"--db", database, "project", "add", "demo"}, strings.NewReader(""), &output, &errorOutput); code != 0 {
+		t.Fatalf("project add failed: %s", errorOutput.String())
+	}
+	output.Reset()
+	errorOutput.Reset()
+	if code := Run([]string{"--db", database, "model", "select", "embedding", "ollama", "broken-embed"}, strings.NewReader(""), &output, &errorOutput); code != 0 {
+		t.Fatalf("model select failed: %s", errorOutput.String())
+	}
+
+	ndjson := "{\"key\":\"batch.p1\",\"kind\":\"decision\",\"value\":\"Batch persisted item 1\"}\n{\"key\":\"batch.p2\",\"value\":\"Batch persisted item 2\"}\n{\"op\":\"link\",\"fromKey\":\"batch.p1\",\"toKey\":\"batch.p2\",\"relation\":\"depends_on\"}\n"
+	output.Reset()
+	errorOutput.Reset()
+	code := Run([]string{"--db", database, "--project", "demo", "remember", "--batch", "-", "--json"}, strings.NewReader(ndjson), &output, &errorOutput)
+	if code != 0 {
+		t.Fatalf("remember --batch CLI returned non-zero %d: stdout=%q stderr=%q", code, output.String(), errorOutput.String())
+	}
+	var saved store.BatchResult
+	if err := json.Unmarshal(output.Bytes(), &saved); err != nil {
+		t.Fatalf("invalid BatchResult JSON (%v): %q", err, output.String())
+	}
+	if !saved.Persisted || saved.Applied != 3 || saved.EmbeddingStatus != "failed" || len(saved.Warnings) == 0 {
+		t.Fatalf("unexpected BatchResult on partial failure: %#v", saved)
+	}
+}
