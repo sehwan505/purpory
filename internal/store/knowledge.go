@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"strings"
@@ -120,108 +121,102 @@ func (s *Store) Graph(ctx context.Context, projectID string) ([]graph.Node, []gr
 
 // ReplaceKnowledge atomically publishes one ingested snapshot while preserving durable memories.
 func (s *Store) ReplaceKnowledge(ctx context.Context, projectID string, materials []material.Material, nodes []graph.Node, claims []graph.Claim, edges []graph.Edge, revision int64) error {
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return fmt.Errorf("replace knowledge: begin: %w", err)
-	}
-	defer tx.Rollback()
-	result, err := tx.ExecContext(ctx, "UPDATE projects SET knowledge_revision = knowledge_revision + 1 WHERE id = ? AND knowledge_revision = ?", projectID, revision)
-	if err != nil {
-		return fmt.Errorf("replace knowledge: claim revision: %w", err)
-	}
-	if count, err := result.RowsAffected(); err != nil {
-		return err
-	} else if count != 1 {
-		return errors.New("replace knowledge: project changed during ingest; retry")
-	}
-	if _, err := tx.ExecContext(ctx, `DELETE FROM edges WHERE project_id = ? AND owner = 'observed'`, projectID); err != nil {
-		return fmt.Errorf("replace knowledge: clear observed edges: %w", err)
-	}
-	if _, err := tx.ExecContext(ctx, `DELETE FROM claims WHERE project_id = ?`, projectID); err != nil {
-		return fmt.Errorf("replace knowledge: clear claims: %w", err)
-	}
-	if _, err := tx.ExecContext(ctx, `
-		DELETE FROM search_fts
-		WHERE project_id = ? AND node_id IN (
-			SELECT id FROM nodes WHERE project_id = ? AND owner = 'observed'
-		)
-	`, projectID, projectID); err != nil {
-		return fmt.Errorf("replace knowledge: clear observed fts: %w", err)
-	}
-	if _, err := tx.ExecContext(ctx, `
-		UPDATE nodes SET owner = 'durable', state = 'missing', provenance = 'durable-link',
-			material_id = '', locator = '', content = ''
-		WHERE project_id = ? AND owner = 'observed' AND EXISTS (
-			SELECT 1 FROM edges
-			WHERE edges.project_id = nodes.project_id AND edges.owner = 'durable'
-			  AND (edges.source_id = nodes.id OR edges.target_id = nodes.id)
-		)
-	`, projectID); err != nil {
-		return fmt.Errorf("replace knowledge: retain linked nodes: %w", err)
-	}
-	if _, err := tx.ExecContext(ctx, `DELETE FROM nodes WHERE project_id = ? AND owner = 'observed'`, projectID); err != nil {
-		return fmt.Errorf("replace knowledge: clear observed nodes: %w", err)
-	}
-	if _, err := tx.ExecContext(ctx, `DELETE FROM materials WHERE project_id = ?`, projectID); err != nil {
-		return fmt.Errorf("replace knowledge: clear materials: %w", err)
-	}
-	for _, value := range materials {
-		if _, err := tx.ExecContext(ctx, `
-			INSERT INTO materials(project_id, id, uri, media_type, processor, content_hash, size, modified_at)
-			VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-		`, projectID, value.ID, value.URI, value.MediaType, value.Processor, value.Hash, value.Size, value.ModifiedAt); err != nil {
-			return fmt.Errorf("replace knowledge: insert material: %w", err)
+	return s.withWriteTx(ctx, "replace knowledge", func(conn *sql.Conn) error {
+		result, err := conn.ExecContext(ctx, "UPDATE projects SET knowledge_revision = knowledge_revision + 1 WHERE id = ? AND knowledge_revision = ?", projectID, revision)
+		if err != nil {
+			return fmt.Errorf("replace knowledge: claim revision: %w", err)
 		}
-	}
-	for _, node := range nodes {
-		ref := node.Ref
-		if ref == "" {
-			ref = node.ID
-		}
-		if _, err := tx.ExecContext(ctx, `
-			INSERT INTO nodes(project_id, id, label, kind, subkind, ref, owner, state, provenance, material_id, material_uri, locator, content)
-			VALUES (?, ?, ?, ?, ?, ?, 'observed', 'active', ?, ?, ?, ?, ?)
-			ON CONFLICT(project_id, id) DO UPDATE SET
-				label=excluded.label, kind=excluded.kind, subkind=excluded.subkind, ref=excluded.ref,
-				owner='observed', state='active', provenance=excluded.provenance,
-				material_id=excluded.material_id, material_uri=excluded.material_uri,
-				locator=excluded.locator, content=excluded.content
-		`, projectID, node.ID, node.Label, node.Kind, node.Subkind, ref, node.MaterialURI, node.MaterialID, node.MaterialURI, node.Locator, node.Content); err != nil {
-			return fmt.Errorf("replace knowledge: insert node: %w", err)
-		}
-		if err := upsertSearchFTSNode(ctx, tx, projectID, node.ID, node.Label, node.MaterialURI, node.Content); err != nil {
+		if count, err := result.RowsAffected(); err != nil {
 			return err
+		} else if count != 1 {
+			return errors.New("replace knowledge: project changed during ingest; retry")
 		}
-	}
-	for _, claim := range claims {
-		if _, err := tx.ExecContext(ctx, `
-			INSERT INTO claims(project_id, material_id, source_id, target_id, target, relation)
-			VALUES (?, ?, ?, ?, ?, ?)
-		`, projectID, claim.MaterialID, claim.SourceID, claim.TargetID, claim.TargetLabel, claim.Relation); err != nil {
-			return fmt.Errorf("replace knowledge: insert claim: %w", err)
+		if _, err := conn.ExecContext(ctx, `DELETE FROM edges WHERE project_id = ? AND owner = 'observed'`, projectID); err != nil {
+			return fmt.Errorf("replace knowledge: clear observed edges: %w", err)
 		}
-	}
-	for _, edge := range edges {
-		if _, err := tx.ExecContext(ctx, `
-			INSERT INTO edges(project_id, source_id, target_id, relation, owner, provenance, state, created_at)
-			VALUES (?, ?, ?, ?, 'observed', 'ingest', 'active', unixepoch()) ON CONFLICT DO NOTHING
-		`, projectID, edge.SourceID, edge.TargetID, edge.Relation); err != nil {
-			return fmt.Errorf("replace knowledge: insert edge: %w", err)
+		if _, err := conn.ExecContext(ctx, `DELETE FROM claims WHERE project_id = ?`, projectID); err != nil {
+			return fmt.Errorf("replace knowledge: clear claims: %w", err)
 		}
-	}
-	if _, err := tx.ExecContext(ctx, `
-		DELETE FROM embeddings
-		WHERE project_id = ? AND NOT EXISTS (
-			SELECT 1 FROM nodes
-			WHERE nodes.project_id = embeddings.project_id AND nodes.id = embeddings.node_id
-		)
-	`, projectID); err != nil {
-		return fmt.Errorf("replace knowledge: remove orphan embeddings: %w", err)
-	}
-	if err := tx.Commit(); err != nil {
-		return fmt.Errorf("replace knowledge: commit: %w", err)
-	}
-	return nil
+		if _, err := conn.ExecContext(ctx, `
+			DELETE FROM search_fts
+			WHERE project_id = ? AND node_id IN (
+				SELECT id FROM nodes WHERE project_id = ? AND owner = 'observed'
+			)
+		`, projectID, projectID); err != nil {
+			return fmt.Errorf("replace knowledge: clear observed fts: %w", err)
+		}
+		if _, err := conn.ExecContext(ctx, `
+			UPDATE nodes SET owner = 'durable', state = 'missing', provenance = 'durable-link',
+				material_id = '', locator = '', content = ''
+			WHERE project_id = ? AND owner = 'observed' AND EXISTS (
+				SELECT 1 FROM edges
+				WHERE edges.project_id = nodes.project_id AND edges.owner = 'durable'
+				  AND (edges.source_id = nodes.id OR edges.target_id = nodes.id)
+			)
+		`, projectID); err != nil {
+			return fmt.Errorf("replace knowledge: retain linked nodes: %w", err)
+		}
+		if _, err := conn.ExecContext(ctx, `DELETE FROM nodes WHERE project_id = ? AND owner = 'observed'`, projectID); err != nil {
+			return fmt.Errorf("replace knowledge: clear observed nodes: %w", err)
+		}
+		if _, err := conn.ExecContext(ctx, `DELETE FROM materials WHERE project_id = ?`, projectID); err != nil {
+			return fmt.Errorf("replace knowledge: clear materials: %w", err)
+		}
+		for _, value := range materials {
+			if _, err := conn.ExecContext(ctx, `
+				INSERT INTO materials(project_id, id, uri, media_type, processor, content_hash, size, modified_at)
+				VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+			`, projectID, value.ID, value.URI, value.MediaType, value.Processor, value.Hash, value.Size, value.ModifiedAt); err != nil {
+				return fmt.Errorf("replace knowledge: insert material: %w", err)
+			}
+		}
+		for _, node := range nodes {
+			ref := node.Ref
+			if ref == "" {
+				ref = node.ID
+			}
+			if _, err := conn.ExecContext(ctx, `
+				INSERT INTO nodes(project_id, id, label, kind, subkind, ref, owner, state, provenance, material_id, material_uri, locator, content)
+				VALUES (?, ?, ?, ?, ?, ?, 'observed', 'active', ?, ?, ?, ?, ?)
+				ON CONFLICT(project_id, id) DO UPDATE SET
+					label=excluded.label, kind=excluded.kind, subkind=excluded.subkind, ref=excluded.ref,
+					owner='observed', state='active', provenance=excluded.provenance,
+					material_id=excluded.material_id, material_uri=excluded.material_uri,
+					locator=excluded.locator, content=excluded.content
+			`, projectID, node.ID, node.Label, node.Kind, node.Subkind, ref, node.MaterialURI, node.MaterialID, node.MaterialURI, node.Locator, node.Content); err != nil {
+				return fmt.Errorf("replace knowledge: insert node: %w", err)
+			}
+			if err := upsertSearchFTSNode(ctx, conn, projectID, node.ID, node.Label, node.MaterialURI, node.Content); err != nil {
+				return err
+			}
+		}
+		for _, claim := range claims {
+			if _, err := conn.ExecContext(ctx, `
+				INSERT INTO claims(project_id, material_id, source_id, target_id, target, relation)
+				VALUES (?, ?, ?, ?, ?, ?)
+			`, projectID, claim.MaterialID, claim.SourceID, claim.TargetID, claim.TargetLabel, claim.Relation); err != nil {
+				return fmt.Errorf("replace knowledge: insert claim: %w", err)
+			}
+		}
+		for _, edge := range edges {
+			if _, err := conn.ExecContext(ctx, `
+				INSERT INTO edges(project_id, source_id, target_id, relation, owner, provenance, state, created_at)
+				VALUES (?, ?, ?, ?, 'observed', 'ingest', 'active', unixepoch()) ON CONFLICT DO NOTHING
+			`, projectID, edge.SourceID, edge.TargetID, edge.Relation); err != nil {
+				return fmt.Errorf("replace knowledge: insert edge: %w", err)
+			}
+		}
+		if _, err := conn.ExecContext(ctx, `
+			DELETE FROM embeddings
+			WHERE project_id = ? AND NOT EXISTS (
+				SELECT 1 FROM nodes
+				WHERE nodes.project_id = embeddings.project_id AND nodes.id = embeddings.node_id
+			)
+		`, projectID); err != nil {
+			return fmt.Errorf("replace knowledge: remove orphan embeddings: %w", err)
+		}
+		return nil
+	})
 }
 
 func (s *Store) KnowledgeRevision(ctx context.Context, projectID string) (int64, error) {

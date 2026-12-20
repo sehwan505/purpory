@@ -16,8 +16,9 @@ const (
 )
 
 var (
-	ErrNotRegistered = errors.New("project is not registered")
-	ErrAmbiguous     = errors.New("multiple projects exist; select one with --project, PURPORY_PROJECT_ID, a .purpory file, or `purpory project use`")
+	ErrNotRegistered  = errors.New("project is not registered")
+	ErrAmbiguous      = errors.New("multiple projects exist; select one with --project, PURPORY_PROJECT_ID, a .purpory file, or `purpory project use`")
+	currentWorkingDir = os.Getwd
 )
 
 type Project struct {
@@ -33,9 +34,9 @@ func RequestedID(explicitID string) (string, error) {
 	if id := strings.TrimSpace(os.Getenv("PURPORY_PROJECT_ID")); id != "" {
 		return id, nil
 	}
-	cwd, err := os.Getwd()
+	cwd, err := currentWorkingDir()
 	if err != nil {
-		return "", nil
+		return "", fmt.Errorf("resolve working directory: %w", err)
 	}
 	return MarkerProjectID(cwd)
 }
@@ -91,7 +92,7 @@ func readMarkerFile(path string) (string, error) {
 		}
 		return line, nil
 	}
-	return "", nil
+	return "", fmt.Errorf("read %s: marker file does not contain a project ID", path)
 }
 
 func ValidateID(id string) (string, error) {

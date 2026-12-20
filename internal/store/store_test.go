@@ -6,7 +6,9 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/sehwan505/purpory/internal/graph"
 	"github.com/sehwan505/purpory/internal/material"
@@ -432,5 +434,224 @@ func TestPinProtectionAndTrustStatusTransitions(t *testing.T) {
 	}
 	if deleted, err := database.DeleteMemoryWithForce(ctx, "demo", "core.rule", true); err != nil || !deleted {
 		t.Fatalf("forced delete failed: %v %v", deleted, err)
+	}
+}
+
+func TestConcurrentWritesAcrossConnectionsSucceedWithoutSQLiteBusy(t *testing.T) {
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), "concurrent.db")
+
+	setup, err := Open(ctx, dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := setup.SaveProject(ctx, project.Project{ID: "demo", Name: "Demo"}); err != nil {
+		t.Fatal(err)
+	}
+	anchorVal := "Shared anchor memory for concurrent link writes."
+	anchor, err := memory.New("demo", "anchor.root", memory.Decision, &anchorVal, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := setup.SaveMemory(ctx, anchor); err != nil {
+		t.Fatal(err)
+	}
+	if err := setup.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	const workers = 24
+	stores := make([]*Store, workers)
+	for i := 0; i < workers; i++ {
+		s, err := Open(ctx, dbPath)
+		if err != nil {
+			t.Fatalf("open worker store %d: %v", i, err)
+		}
+		stores[i] = s
+		t.Cleanup(func() { _ = s.Close() })
+	}
+
+	start := make(chan struct{})
+	errCh := make(chan error, workers)
+	var wg sync.WaitGroup
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func(id int, s *Store) {
+			defer wg.Done()
+			<-start
+
+			key := fmt.Sprintf("concurrent.item-%02d", id)
+			val := fmt.Sprintf("Concurrent memory payload %d", id)
+			entry, err := memory.New("demo", key, memory.Note, &val, nil)
+			if err != nil {
+				errCh <- fmt.Errorf("worker %d new memory: %w", id, err)
+				return
+			}
+			if _, err := s.SaveMemoryWithOptions(ctx, entry, SaveOptions{}); err != nil {
+				errCh <- fmt.Errorf("worker %d save memory: %w", id, err)
+				return
+			}
+			if _, err := s.UpdateMemoryMetadata(ctx, "demo", key, SaveOptions{
+				StatusSet: true,
+				Status:    memory.StatusVerified,
+			}); err != nil {
+				errCh <- fmt.Errorf("worker %d update metadata: %w", id, err)
+				return
+			}
+			if _, err := s.SaveLink(ctx, "demo", key, "anchor.root", "supports"); err != nil {
+				errCh <- fmt.Errorf("worker %d save link: %w", id, err)
+				return
+			}
+
+			tempKey := fmt.Sprintf("concurrent.temp-%02d", id)
+			tempVal := fmt.Sprintf("Temporary memory %d", id)
+			tempEntry, err := memory.New("demo", tempKey, memory.Note, &tempVal, nil)
+			if err != nil {
+				errCh <- fmt.Errorf("worker %d new temp: %w", id, err)
+				return
+			}
+			if _, err := s.SaveMemoryWithOptions(ctx, tempEntry, SaveOptions{}); err != nil {
+				errCh <- fmt.Errorf("worker %d save temp: %w", id, err)
+				return
+			}
+			if deleted, err := s.DeleteMemoryWithForce(ctx, "demo", tempKey, false); err != nil || !deleted {
+				errCh <- fmt.Errorf("worker %d delete temp: deleted=%v err=%w", id, deleted, err)
+				return
+			}
+		}(i, stores[i])
+	}
+	close(start)
+	wg.Wait()
+	close(errCh)
+
+	for err := range errCh {
+		t.Error(err)
+	}
+	if t.Failed() {
+		return
+	}
+
+	verify, err := Open(ctx, dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer verify.Close()
+	memories, err := verify.Memories(ctx, "demo", "concurrent")
+	if err != nil || len(memories) != workers {
+		t.Fatalf("expected %d persisted memories, got %d (err=%v)", workers, len(memories), err)
+	}
+	for _, item := range memories {
+		if item.Status != memory.StatusVerified {
+			t.Fatalf("memory %q status = %q, want verified", item.Key, item.Status)
+		}
+	}
+	links, err := verify.Links(ctx, "demo", "anchor.root")
+	if err != nil || len(links) != workers {
+		t.Fatalf("expected %d persisted links, got %d (err=%v)", workers, len(links), err)
+	}
+}
+
+func TestOpenReadFastPathSucceedsWhileWriterHoldsImmediateLock(t *testing.T) {
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), "fastpath.db")
+
+	writer, err := Open(ctx, dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer writer.Close()
+	if err := writer.SaveProject(ctx, project.Project{ID: "demo", Name: "Demo"}); err != nil {
+		t.Fatal(err)
+	}
+	v1 := "First durable memory"
+	v2 := "Second durable memory"
+	m1, err := memory.New("demo", "alpha.one", memory.Decision, &v1, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m2, err := memory.New("demo", "alpha.two", memory.Note, &v2, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := writer.SaveMemory(ctx, m1); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := writer.SaveMemory(ctx, m2); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := writer.SaveLink(ctx, "demo", "alpha.one", "alpha.two", "supports"); err != nil {
+		t.Fatal(err)
+	}
+
+	// Hold an active BEGIN IMMEDIATE write lock on a separate connection.
+	lockConn, err := writer.db.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lockConn.Close()
+	if _, err := lockConn.ExecContext(ctx, "BEGIN IMMEDIATE"); err != nil {
+		t.Fatal(err)
+	}
+	defer lockConn.ExecContext(context.Background(), "ROLLBACK")
+	if _, err := lockConn.ExecContext(ctx, "INSERT INTO settings(key, value) VALUES ('lock.holder', 'active')"); err != nil {
+		t.Fatal(err)
+	}
+
+	// Opening and reading must bypass write DDL and finish well below busy_timeout.
+	readCtx, cancel := context.WithTimeout(ctx, 1*time.Second)
+	defer cancel()
+	reader, err := Open(readCtx, dbPath)
+	if err != nil {
+		t.Fatalf("store.Open blocked on active BEGIN IMMEDIATE lock: %v", err)
+	}
+	defer reader.Close()
+
+	memories, err := reader.Memories(readCtx, "demo", "")
+	if err != nil || len(memories) != 2 {
+		t.Fatalf("Memories under active write lock = %d, %v", len(memories), err)
+	}
+	got, err := reader.Memory(readCtx, "demo", "alpha.one")
+	if err != nil || got.Key != "alpha.one" {
+		t.Fatalf("Memory under active write lock = %#v, %v", got, err)
+	}
+	links, err := reader.Links(readCtx, "demo", "alpha.one")
+	if err != nil || len(links) != 1 {
+		t.Fatalf("Links under active write lock = %#v, %v", links, err)
+	}
+}
+
+func TestResolveProjectErrorsWhenDefaultProjectIsMissingOrUnregistered(t *testing.T) {
+	ctx := context.Background()
+	database, err := Open(ctx, filepath.Join(t.TempDir(), "dangling-default.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = database.Close() })
+
+	sole := project.Project{ID: "sole", Name: "Sole Project"}
+	if err := database.SaveProject(ctx, sole); err != nil {
+		t.Fatal(err)
+	}
+	// Point default.project to a non-existent project ID directly in settings.
+	if err := database.SaveSetting(ctx, defaultProjectSetting, "ghost-project"); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := database.ResolveProject(ctx, ""); !errors.Is(err, project.ErrNotRegistered) {
+		t.Fatalf("dangling default.project silently resolved to %#v (err=%v), want ErrNotRegistered", got, err)
+	}
+
+	// Also verify a soft-unregistered project pointed to by default.project returns an error instead of falling back.
+	ghost := project.Project{ID: "stale", Name: "Stale"}
+	if err := database.SaveProject(ctx, ghost); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := database.SetDefaultProject(ctx, ghost.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := database.db.ExecContext(ctx, "UPDATE projects SET registered = 0 WHERE id = ?", ghost.ID); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := database.ResolveProject(ctx, ""); !errors.Is(err, project.ErrNotRegistered) {
+		t.Fatalf("unregistered default.project silently resolved to %#v (err=%v), want ErrNotRegistered", got, err)
 	}
 }

@@ -97,6 +97,9 @@ func TestEmbeddingBackfillAndSemanticRanking(t *testing.T) {
 	if len(found.Matches[0].Signals) != 2 || found.Matches[0].Signals[0].Kind != "typed-ppr" || found.Matches[0].Signals[1].Kind != "semantic-seed" {
 		t.Fatalf("semantic match signals missing: %#v", found.Matches[0].Signals)
 	}
+	if found.Meta == nil || !found.Meta.VectorRequested || !found.Meta.VectorUsed || found.Meta.Degraded || len(found.Meta.Warnings) != 0 {
+		t.Fatalf("unexpected query meta on healthy semantic search: %#v", found.Meta)
+	}
 }
 
 func TestQueryFallsBackWhenSemanticSearchTimesOut(t *testing.T) {
@@ -129,6 +132,9 @@ func TestQueryFallsBackWhenSemanticSearchTimesOut(t *testing.T) {
 	result, err := service.Query(ctx, "Searchable fallback", 5)
 	if err != nil || len(result.Matches) == 0 || time.Since(started) > semanticQueryTimeout+time.Second {
 		t.Fatalf("query did not fall back after semantic timeout: %#v %v (%s)", result, err, time.Since(started))
+	}
+	if result.Meta == nil || !result.Meta.VectorRequested || result.Meta.VectorUsed || !result.Meta.Degraded || len(result.Meta.Warnings) == 0 {
+		t.Fatalf("query meta did not surface timeout degradation: %#v", result.Meta)
 	}
 }
 
@@ -207,5 +213,84 @@ func TestSemanticQueryIncludesIngestedKnowledge(t *testing.T) {
 	}
 	if !observedSeed {
 		t.Fatalf("observed knowledge was not a semantic seed: %#v", found.Matches)
+	}
+}
+
+func TestQueryReportsDegradedMetaOnHTTPErrorAndZeroValidVectors(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(response http.ResponseWriter, request *http.Request) {
+		http.Error(response, "embedding service unavailable", http.StatusInternalServerError)
+	}))
+	t.Cleanup(server.Close)
+	t.Setenv("PURPORY_OLLAMA_URL", server.URL)
+
+	ctx := context.Background()
+	service := openTestService(t, filepath.Join(t.TempDir(), "degraded.db"), "demo")
+	value := "Lexical evidence remains queryable during embedding degradation."
+	if _, err := service.Remember(ctx, "knowledge.degraded", memory.Note, &value, nil); err != nil {
+		t.Fatal(err)
+	}
+
+	// Default (no configured embedding model): vector is not requested and not degraded.
+	defaultRes, err := service.Query(ctx, "Lexical evidence", 5)
+	if err != nil || len(defaultRes.Matches) == 0 {
+		t.Fatalf("default query failed: %#v %v", defaultRes, err)
+	}
+	if defaultRes.Meta == nil || defaultRes.Meta.VectorRequested || defaultRes.Meta.VectorUsed || defaultRes.Meta.Degraded || len(defaultRes.Meta.Warnings) != 0 {
+		t.Fatalf("unexpected default query meta: %#v", defaultRes.Meta)
+	}
+
+	// Configure embedding model with zero stored embeddings -> degraded with warning.
+	if _, err := service.SelectModel(ctx, "embedding", "broken-embed"); err != nil {
+		t.Fatal(err)
+	}
+	zeroVecRes, err := service.Query(ctx, "Lexical evidence", 5)
+	if err != nil || len(zeroVecRes.Matches) == 0 {
+		t.Fatalf("zero-vector fallback query failed: %#v %v", zeroVecRes, err)
+	}
+	if zeroVecRes.Meta == nil || !zeroVecRes.Meta.VectorRequested || zeroVecRes.Meta.VectorUsed || !zeroVecRes.Meta.Degraded || len(zeroVecRes.Meta.Warnings) == 0 {
+		t.Fatalf("zero-vector query did not report degraded meta: %#v", zeroVecRes.Meta)
+	}
+
+	// Seed a valid embedding so provider.Embed is actually called and fails with HTTP 500.
+	nodes, _, err := service.store.Graph(ctx, "demo")
+	if err != nil {
+		t.Fatal(err)
+	}
+	candidate := embeddingCandidates(nodes)[0]
+	if err := service.store.SaveEmbedding(ctx, "demo", candidate.node.ID, candidate.hash, "broken-embed", make([]float64, embeddingDimensions)); err != nil {
+		t.Fatal(err)
+	}
+	httpErrRes, err := service.Query(ctx, "Lexical evidence", 5)
+	if err != nil || len(httpErrRes.Matches) == 0 {
+		t.Fatalf("HTTP error fallback query failed: %#v %v", httpErrRes, err)
+	}
+	if httpErrRes.Meta == nil || !httpErrRes.Meta.VectorRequested || httpErrRes.Meta.VectorUsed || !httpErrRes.Meta.Degraded || len(httpErrRes.Meta.Warnings) == 0 {
+		t.Fatalf("HTTP error query did not report degraded meta: %#v", httpErrRes.Meta)
+	}
+}
+
+func TestRememberPersistsAndReportsWarningWhenEmbeddingFails(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(response http.ResponseWriter, request *http.Request) {
+		http.Error(response, "ollama offline", http.StatusServiceUnavailable)
+	}))
+	t.Cleanup(server.Close)
+	t.Setenv("PURPORY_OLLAMA_URL", server.URL)
+
+	ctx := context.Background()
+	service := openTestService(t, filepath.Join(t.TempDir(), "remember-partial.db"), "demo")
+	if _, err := service.SelectModel(ctx, "embedding", "broken-embed"); err != nil {
+		t.Fatal(err)
+	}
+	value := "Durable memory must survive post-commit embedding failures."
+	res, err := service.Remember(ctx, "decision.partial", memory.Decision, &value, nil)
+	if err != nil {
+		t.Fatalf("Remember returned fatal error after DB commit: %v", err)
+	}
+	if !res.Persisted || res.Action != "created" || res.VersionID == 0 || res.EmbeddingStatus != "failed" || len(res.Warnings) == 0 {
+		t.Fatalf("unexpected SaveResult on embedding failure: %#v", res)
+	}
+	stored, err := service.Memory(ctx, "decision.partial")
+	if err != nil || stored.Value == nil || *stored.Value != value {
+		t.Fatalf("persisted memory missing from store: %#v %v", stored, err)
 	}
 }
