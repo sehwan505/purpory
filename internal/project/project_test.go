@@ -4,6 +4,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -86,7 +87,7 @@ func TestMarkerProjectIDRejectsOversizedAndUnreadableFiles(t *testing.T) {
 	}
 
 	// Unreadable regular marker file must return an error instead of silently falling back.
-	if os.Geteuid() == 0 {
+	if runtime.GOOS == "windows" || os.Geteuid() == 0 {
 		return
 	}
 	unreadableDir := t.TempDir()
