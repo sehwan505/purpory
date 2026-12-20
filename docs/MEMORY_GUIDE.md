@@ -16,23 +16,26 @@ prompts or creating duplicate keys.
 1. **Scan the compact index** (pinned items first, then decisions, then recent updates):
    ```sh
    purpory remember --list --brief
-   # or narrow to one area:
-   purpory remember --list --brief --prefix thesis
+   # or narrow by prefix, trust status, kind, pin state, or limit:
+   purpory remember --list --brief --prefix thesis --status verified --kind decision --pinned --limit 10
    ```
 2. **Query durable memory before searching raw files**:
    ```sh
    purpory query "cash flow margin"
    purpory query --verified "risk limit"
+   # Skip ingested files (--memory-only) or skip embeddings (--no-embed) for low-latency lookup:
+   purpory query --memory-only --no-embed --json "cash flow margin"
    ```
 
 ### Step 2 — During Work (Inspect Constraints & Relations)
-Use `get <key>` before relying on a key decision or thesis:
+Use `get <key>` before relying on a key decision or thesis (pass `--depth 2..5` for multi-hop `lineage`):
 ```sh
 purpory get thesis.nvda.moat
+purpory get thesis.nvda.moat --depth 2 --json
 ```
 Check the logical flags returned by `get` and `query`:
 - **`contradictions`**: One or more memories linked via `contradicts` hold
-  opposing evidence or constraints. Read them before drawing conclusions.
+  opposing evidence or constraints (including `source` and `updatedAt` when present). Read them before drawing conclusions.
 - **`supersededBy`**: A newer memory replaced this one via `supersedes`. Follow
   the replacement key instead of acting on historical text.
 
@@ -45,6 +48,18 @@ purpory remember thesis.nvda.margin --kind decision \
   --value "Gross margin holds above 70% while Blackwell ramps." \
   --source "reports/2026-q3-nvda.md"
 
+# Read multiline/quoted values from stdin without shell escaping:
+cat <<'EOF' | purpory remember thesis.nvda.margin --value-stdin
+Gross margin holds above 70% while Blackwell ramps.
+EOF
+
+# Or apply multiple memories and links atomically in one NDJSON batch (file path or - for stdin):
+purpory remember --batch - <<'EOF'
+{"key":"thesis.nvda.margin","kind":"decision","value":"Gross margin holds above 70%.","verified":true}
+{"key":"risk.nvda.margin","kind":"note","value":"Initial yield pressure could compress margin."}
+{"op":"link","fromKey":"risk.nvda.margin","toKey":"thesis.nvda.margin","relation":"contradicts"}
+EOF
+
 # Promote once verified (or pass --verified directly when already verified):
 purpory remember thesis.nvda.margin --verified
 
@@ -54,6 +69,7 @@ purpory remember thesis.nvda.margin --pin
 # Record logical structure (any label, plus native contradicts / supersedes):
 purpory link risk.nvda.margin thesis.nvda.margin --relation contradicts
 ```
+Omitting `--kind` when updating an existing key preserves its existing kind (only new keys default to `note`). Every command accepts `--json` either globally (`purpory --json ...`) or on the subcommand (`purpory <cmd> --json ...`), and empty list outputs serialize as `[]`.
 Check `similarKeys` in the `remember` JSON output. If Purpory surfaces an
 existing key covering the same topic, update or supersede that key instead of
 creating near-duplicates.
@@ -106,7 +122,7 @@ Purpory natively interprets two universal logical relations across `get` and `qu
 1. **`contradicts`** (`A contradicts B`, symmetric on read):
    - Meaning: `A` and `B` represent opposing evidence, counter-arguments, or conflicting constraints.
    - Behavior: Reading or querying either `A` or `B` directly attaches
-     `contradictions: [{key, kind, summary, status}]` so neither side is missed.
+     `contradictions: [{key, kind, summary, status, source?, updatedAt?}]` so neither side is missed.
 2. **`supersedes`** (`B supersedes A`):
    - Meaning: Newer memory `B` replaces older memory `A` while keeping `A` for audit/history.
    - Behavior: `get A` and `query` mark `A` with `supersededBy: ["B"]`, and `query`

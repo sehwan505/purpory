@@ -14,6 +14,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/sehwan505/purpory/internal/memory"
 	"modernc.org/sqlite"
 	sqlite3 "modernc.org/sqlite/lib"
 )
@@ -27,12 +28,13 @@ type Store struct {
 }
 
 type SaveResult struct {
-	Action          string   `json:"action"`
-	VersionID       int64    `json:"versionId"`
-	SimilarKeys     []string `json:"similarKeys,omitempty"`
-	Persisted       bool     `json:"persisted"`
-	EmbeddingStatus string   `json:"embeddingStatus,omitempty"`
-	Warnings        []string `json:"warnings,omitempty"`
+	Action          string      `json:"action"`
+	VersionID       int64       `json:"versionId"`
+	SimilarKeys     []string    `json:"similarKeys,omitempty"`
+	Persisted       bool        `json:"persisted"`
+	EmbeddingStatus string      `json:"embeddingStatus,omitempty"`
+	Warnings        []string    `json:"warnings,omitempty"`
+	Kind            memory.Kind `json:"-"`
 }
 
 const (

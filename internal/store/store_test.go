@@ -655,3 +655,137 @@ func TestResolveProjectErrorsWhenDefaultProjectIsMissingOrUnregistered(t *testin
 		t.Fatalf("unregistered default.project silently resolved to %#v (err=%v), want ErrNotRegistered", got, err)
 	}
 }
+
+func TestPreserveKindDeleteVersionsFilterAndAtomicBatch(t *testing.T) {
+	ctx := context.Background()
+	database, err := Open(ctx, filepath.Join(t.TempDir(), "wave3-store.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = database.Close() })
+
+	// Empty project list returns non-nil empty slice.
+	emptyProjects, err := database.Projects(ctx)
+	if err != nil || emptyProjects == nil || len(emptyProjects) != 0 {
+		t.Fatalf("empty projects should be non-nil empty slice: %#v %v", emptyProjects, err)
+	}
+
+	if err := database.SaveProject(ctx, project.Project{ID: "demo", Name: "Demo"}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Empty memories and versions return non-nil empty slices.
+	if emptyMems, err := database.Memories(ctx, "demo", ""); err != nil || emptyMems == nil || len(emptyMems) != 0 {
+		t.Fatalf("empty memories should be non-nil empty slice: %#v %v", emptyMems, err)
+	}
+	if emptyVers, err := database.MemoryVersions(ctx, "demo", "missing.key"); err != nil || emptyVers == nil || len(emptyVers) != 0 {
+		t.Fatalf("empty versions should be non-nil empty slice: %#v %v", emptyVers, err)
+	}
+
+	// 1. PreserveKind keeps decision kind and intent node/embedding identity.
+	v1 := "Initial thesis"
+	dec, err := memory.New("demo", "thesis.keep", memory.Decision, &v1, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := database.SaveMemoryWithOptions(ctx, dec, SaveOptions{StatusSet: true, Status: memory.StatusVerified}); err != nil {
+		t.Fatal(err)
+	}
+	intentID := graph.ReferenceID(graph.KindIntent, "thesis.keep")
+	if err := database.SaveEmbedding(ctx, "demo", intentID, "h1", "test-model", []float64{1, 0}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Same value with PreserveKind=true is unchanged and keeps verified status + decision kind.
+	samePlaceholder, err := memory.New("demo", "thesis.keep", memory.Note, &v1, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sameRes, err := database.SaveMemoryWithOptions(ctx, samePlaceholder, SaveOptions{PreserveKind: true})
+	if err != nil || sameRes.Action != "unchanged" || sameRes.Kind != memory.Decision {
+		t.Fatalf("same-value preserve kind failed: %#v %v", sameRes, err)
+	}
+
+	// New value with PreserveKind=true preserves decision kind and keeps intent node/embedding.
+	v2 := "Revised thesis"
+	updPlaceholder, err := memory.New("demo", "thesis.keep", memory.Note, &v2, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	updRes, err := database.SaveMemoryWithOptions(ctx, updPlaceholder, SaveOptions{PreserveKind: true})
+	if err != nil || updRes.Action != "updated" || updRes.Kind != memory.Decision {
+		t.Fatalf("update preserve kind failed: %#v %v", updRes, err)
+	}
+	got, err := database.Memory(ctx, "demo", "thesis.keep")
+	if err != nil || got.Kind != memory.Decision || *got.Value != v2 {
+		t.Fatalf("stored memory lost decision kind: %#v %v", got, err)
+	}
+	embeds, err := database.Embeddings(ctx, "demo", "test-model")
+	if err != nil || len(embeds) != 1 || embeds[0].NodeID != intentID {
+		t.Fatalf("intent embedding was dropped on kind-preserved update: %#v %v", embeds, err)
+	}
+
+	// 2. DeleteMemory clears memory_versions so key reuse has clean history.
+	if deleted, err := database.DeleteMemory(ctx, "demo", "thesis.keep"); err != nil || !deleted {
+		t.Fatalf("delete failed: %v %v", deleted, err)
+	}
+	if vers, err := database.MemoryVersions(ctx, "demo", "thesis.keep"); err != nil || vers == nil || len(vers) != 0 {
+		t.Fatalf("versions survived delete: %#v %v", vers, err)
+	}
+	v3 := "Brand new thesis after reuse"
+	recreated, err := memory.New("demo", "thesis.keep", memory.Decision, &v3, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := database.SaveMemory(ctx, recreated); err != nil {
+		t.Fatal(err)
+	}
+	reusedVers, err := database.MemoryVersions(ctx, "demo", "thesis.keep")
+	if err != nil || len(reusedVers) != 1 || *reusedVers[0].Value != v3 {
+		t.Fatalf("reused key history polluted: %#v %v", reusedVers, err)
+	}
+
+	// 3. Atomic batch: memories + links in single tx, rollback on pinned violation.
+	trueVal, falseVal := true, false
+	aVal, bVal, cVal := "Exp A", "Exp B", "Pinned core rule"
+	batchRes, affected, err := database.SaveBatch(ctx, "demo", []BatchOperation{
+		{Key: "exp.a", Kind: memory.Decision, Value: &aVal, Verified: &trueVal, Pin: &trueVal},
+		{Op: "remember", Key: "exp.b", Value: &bVal, Verified: &falseVal, Pin: &falseVal},
+		{Op: "link", FromKey: "exp.a", ToKey: "exp.b", Relation: "depends_on"},
+	}, false)
+	if err != nil || !batchRes.Persisted || batchRes.Applied != 3 || batchRes.Memories != 2 || batchRes.Links != 1 || len(affected) != 2 {
+		t.Fatalf("atomic batch failed: %#v affected=%v err=%v", batchRes, affected, err)
+	}
+	// Batch touching pinned key without force must roll back earlier writes too.
+	if _, _, err := database.SaveBatch(ctx, "demo", []BatchOperation{
+		{Key: "exp.rollback", Value: &cVal},
+		{Key: "exp.a", Value: &cVal},
+	}, false); !errors.Is(err, memory.ErrPinned) {
+		t.Fatalf("expected ErrPinned on pinned batch item, got %v", err)
+	}
+	if _, err := database.Memory(ctx, "demo", "exp.rollback"); err == nil {
+		t.Fatal("earlier op in failed batch was not rolled back")
+	}
+	// With force=true, modifying pinned key without kind preserves decision kind.
+	if _, _, err := database.SaveBatch(ctx, "demo", []BatchOperation{
+		{Key: "exp.a", Value: &cVal, Verified: &trueVal},
+	}, true); err != nil {
+		t.Fatalf("forced batch update failed: %v", err)
+	}
+	expA, err := database.Memory(ctx, "demo", "exp.a")
+	if err != nil || expA.Kind != memory.Decision || *expA.Value != cVal || !expA.Pinned || expA.Status != memory.StatusVerified {
+		t.Fatalf("forced batch did not preserve kind/pin: %#v %v", expA, err)
+	}
+
+	// 4. MemoriesFiltered supports status, kind, pinned, prefix, and limit.
+	filtered, err := database.MemoriesFiltered(ctx, "demo", MemoryFilter{
+		Prefix:     "exp",
+		Status:     memory.StatusVerified,
+		Kind:       memory.Decision,
+		PinnedOnly: true,
+		Limit:      1,
+	})
+	if err != nil || len(filtered) != 1 || filtered[0].Key != "exp.a" {
+		t.Fatalf("MemoriesFiltered mismatch: %#v %v", filtered, err)
+	}
+}

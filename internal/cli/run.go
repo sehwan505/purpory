@@ -2,6 +2,7 @@ package cli
 
 import (
 	"context"
+	"flag"
 	"fmt"
 	"io"
 
@@ -19,8 +20,11 @@ func Run(arguments []string, input io.Reader, output, errorOutput io.Writer) int
 		fmt.Fprintln(output, usage)
 		return 0
 	}
-	if len(config.Args) == 1 && config.Args[0] == "version" {
-		fmt.Fprintln(output, product.Version)
+	if config.Args[0] == "version" {
+		if err := runVersionCommand(config.Args[1:], config.JSON, output); err != nil {
+			fmt.Fprintf(errorOutput, "purpory: %v\n", err)
+			return 2
+		}
 		return 0
 	}
 	if config.Args[0] == "project" {
@@ -31,7 +35,14 @@ func Run(arguments []string, input io.Reader, output, errorOutput io.Writer) int
 		return 0
 	}
 	if config.Args[0] == "maintenance" {
-		if len(config.Args) != 1 {
+		flags := flag.NewFlagSet("maintenance", flag.ContinueOnError)
+		flags.SetOutput(io.Discard)
+		_ = flags.Bool("json", config.JSON, "write output as JSON")
+		if err := parseFlags(flags, config.Args[1:]); err != nil {
+			fmt.Fprintf(errorOutput, "purpory: %v\n", err)
+			return 2
+		}
+		if flags.NArg() != 0 {
 			fmt.Fprintln(errorOutput, "purpory: maintenance accepts no arguments")
 			return 2
 		}
@@ -52,7 +63,7 @@ func Run(arguments []string, input io.Reader, output, errorOutput io.Writer) int
 			return 1
 		}
 		defer service.Close()
-		if err := runCLI(context.Background(), service, config.Args, input, output); err != nil {
+		if err := runCLIWithJSON(context.Background(), service, config.Args, input, output, config.JSON); err != nil {
 			fmt.Fprintf(errorOutput, "purpory: %v\n", err)
 			return 1
 		}
@@ -64,7 +75,7 @@ func Run(arguments []string, input io.Reader, output, errorOutput io.Writer) int
 		return 1
 	}
 	defer service.Close()
-	if err := runCLI(context.Background(), service, config.Args, input, output); err != nil {
+	if err := runCLIWithJSON(context.Background(), service, config.Args, input, output, config.JSON); err != nil {
 		fmt.Fprintf(errorOutput, "purpory: %v\n", err)
 		return 1
 	}

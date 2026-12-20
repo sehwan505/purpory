@@ -33,6 +33,48 @@ func (s *Service) contextGraph(ctx context.Context) (contextGraph, error) {
 	return newContextGraph(memories, links, nodes, edges), nil
 }
 
+func (s *Service) memoryContextGraph(ctx context.Context) (contextGraph, error) {
+	memories, err := s.store.Memories(ctx, s.project.ID, "")
+	if err != nil {
+		return contextGraph{}, err
+	}
+	links, err := s.store.Links(ctx, s.project.ID, "")
+	if err != nil {
+		return contextGraph{}, err
+	}
+	nodes := make([]graph.Node, len(memories))
+	for index, entry := range memories {
+		nodes[index] = memoryGraphNode(entry)
+	}
+	return newContextGraph(memories, links, nodes, nil), nil
+}
+
+func memoryGraphNode(entry memory.Memory) graph.Node {
+	content := ""
+	if entry.Value != nil {
+		content = *entry.Value
+	} else if entry.Source != nil {
+		content = *entry.Source
+	}
+	source := ""
+	if entry.Source != nil {
+		source = *entry.Source
+	}
+	kind := entry.Kind.NodeKind()
+	return graph.Node{
+		ID:          graph.ReferenceID(kind, entry.Key),
+		Label:       entry.Key,
+		Kind:        kind,
+		Subkind:     string(entry.Kind),
+		Ref:         entry.Key,
+		Owner:       graph.OwnerDurable,
+		State:       graph.StateActive,
+		Provenance:  "memory",
+		MaterialURI: source,
+		Content:     content,
+	}
+}
+
 func newContextGraph(memories []memory.Memory, links []memory.Link, nodes []graph.Node, edges []graph.Edge) contextGraph {
 	result := contextGraph{
 		nodes:        nodes,

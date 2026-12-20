@@ -11,37 +11,44 @@ import (
 )
 
 func (s *Store) SaveLink(ctx context.Context, projectID, fromKey, toKey, relation string) (memory.Link, error) {
+	var link memory.Link
+	err := s.withWriteTx(ctx, "save link", func(conn *sql.Conn) error {
+		var err error
+		link, err = saveLink(ctx, conn, projectID, fromKey, toKey, relation)
+		return err
+	})
+	if err != nil {
+		return memory.Link{}, err
+	}
+	return link, nil
+}
+
+func saveLink(ctx context.Context, database databaseRunner, projectID, fromKey, toKey, relation string) (memory.Link, error) {
 	link, err := memory.ValidateLink(fromKey, toKey, relation)
 	if err != nil {
 		return memory.Link{}, err
 	}
+	for _, key := range []string{link.FromKey, link.ToKey} {
+		var exists int
+		if err := database.QueryRowContext(ctx, `SELECT count(*) FROM memories WHERE project_id = ? AND key = ?`, projectID, key).Scan(&exists); err != nil {
+			return memory.Link{}, fmt.Errorf("save link: check memory %q: %w", key, err)
+		}
+		if exists == 0 {
+			return memory.Link{}, fmt.Errorf("save link: memory %q: %w", key, sql.ErrNoRows)
+		}
+	}
+	if _, err := database.ExecContext(ctx, `
+		INSERT INTO memory_links (project_id, from_key, to_key, relation)
+		VALUES (?, ?, ?, ?)
+		ON CONFLICT(project_id, from_key, to_key, relation) DO NOTHING
+	`, projectID, link.FromKey, link.ToKey, link.Relation); err != nil {
+		return memory.Link{}, fmt.Errorf("save link: %w", err)
+	}
 	var created int64
-	err = s.withWriteTx(ctx, "save link", func(conn *sql.Conn) error {
-		for _, key := range []string{link.FromKey, link.ToKey} {
-			var exists int
-			if err := conn.QueryRowContext(ctx, `SELECT count(*) FROM memories WHERE project_id = ? AND key = ?`, projectID, key).Scan(&exists); err != nil {
-				return fmt.Errorf("save link: check memory %q: %w", key, err)
-			}
-			if exists == 0 {
-				return fmt.Errorf("save link: memory %q: %w", key, sql.ErrNoRows)
-			}
-		}
-		if _, err := conn.ExecContext(ctx, `
-			INSERT INTO memory_links (project_id, from_key, to_key, relation)
-			VALUES (?, ?, ?, ?)
-			ON CONFLICT(project_id, from_key, to_key, relation) DO NOTHING
-		`, projectID, link.FromKey, link.ToKey, link.Relation); err != nil {
-			return fmt.Errorf("save link: %w", err)
-		}
-		if err := conn.QueryRowContext(ctx, `
-			SELECT created_at FROM memory_links WHERE project_id = ? AND from_key = ? AND to_key = ? AND relation = ?
-		`, projectID, link.FromKey, link.ToKey, link.Relation).Scan(&created); err != nil {
-			return fmt.Errorf("save link: load: %w", err)
-		}
-		return nil
-	})
-	if err != nil {
-		return memory.Link{}, err
+	if err := database.QueryRowContext(ctx, `
+		SELECT created_at FROM memory_links WHERE project_id = ? AND from_key = ? AND to_key = ? AND relation = ?
+	`, projectID, link.FromKey, link.ToKey, link.Relation).Scan(&created); err != nil {
+		return memory.Link{}, fmt.Errorf("save link: load: %w", err)
 	}
 	link.CreatedAt = time.Unix(created, 0).UTC().Format(time.RFC3339)
 	return link, nil

@@ -23,7 +23,11 @@ import (
 	"github.com/sehwan505/purpory/internal/store"
 )
 
-const Version = "0.1.0"
+const (
+	Version         = "0.1.0"
+	DefaultGetDepth = 1
+	MaximumGetDepth = 5
+)
 
 type Service struct {
 	project     project.Project
@@ -49,6 +53,8 @@ type RememberOptions struct {
 type QueryOptions struct {
 	Limit        int
 	VerifiedOnly bool
+	MemoryOnly   bool
+	NoEmbed      bool
 }
 
 type QueryResult struct {
@@ -84,11 +90,25 @@ type QuerySignal struct {
 	Score float64 `json:"score,omitempty"`
 }
 
+type LineageEntry struct {
+	Key         string        `json:"key"`
+	Kind        memory.Kind   `json:"kind"`
+	Status      memory.Status `json:"status"`
+	Pinned      bool          `json:"pinned"`
+	Depth       int           `json:"depth"`
+	ViaRelation string        `json:"viaRelation"`
+	FromKey     string        `json:"fromKey"`
+	Summary     string        `json:"summary,omitempty"`
+	Source      string        `json:"source,omitempty"`
+	UpdatedAt   string        `json:"updatedAt,omitempty"`
+}
+
 type GetResult struct {
 	Memory         *memory.Memory  `json:"memory,omitempty"`
 	Links          []memory.Link   `json:"links,omitempty"`
 	Contradictions []Contradiction `json:"contradictions,omitempty"`
 	SupersededBy   []string        `json:"supersededBy,omitempty"`
+	Lineage        []LineageEntry  `json:"lineage,omitempty"`
 	Node           *graph.Node     `json:"node,omitempty"`
 }
 
@@ -254,6 +274,10 @@ func (s *Service) RememberWithOptions(ctx context.Context, key string, kind memo
 		result.EmbeddingStatus = "skipped"
 		return result, nil
 	}
+	if kind == "" {
+		kind = memory.Note
+		saveOpts.PreserveKind = true
+	}
 	entry, err := memory.New(s.project.ID, key, kind, value, source)
 	if err != nil {
 		return store.SaveResult{}, err
@@ -262,8 +286,11 @@ func (s *Service) RememberWithOptions(ctx context.Context, key string, kind memo
 	if err != nil {
 		return store.SaveResult{}, err
 	}
+	if result.Kind != "" {
+		entry.Kind = result.Kind
+	}
 	result.Persisted = true
-	embeddingStatus, embedErr := s.syncNodeEmbeddings(ctx, []string{memoryNodeID(entry)})
+	embeddingStatus, embedErr := s.syncMemoryEmbeddings(ctx, []memory.Memory{entry})
 	result.EmbeddingStatus = embeddingStatus
 	if embedErr != nil {
 		result.Warnings = append(result.Warnings, fmt.Sprintf("sync embeddings: %v", embedErr))
@@ -277,12 +304,46 @@ func (s *Service) RememberWithOptions(ctx context.Context, key string, kind memo
 	return result, nil
 }
 
+func (s *Service) RememberBatch(ctx context.Context, ops []store.BatchOperation, force bool) (store.BatchResult, error) {
+	result, affectedKeys, err := s.store.SaveBatch(ctx, s.project.ID, ops, force)
+	if err != nil {
+		return store.BatchResult{}, err
+	}
+	result.Persisted = true
+	if len(affectedKeys) == 0 {
+		result.EmbeddingStatus = "skipped"
+		return result, nil
+	}
+	entries, err := s.store.MemoriesByKeys(ctx, s.project.ID, affectedKeys)
+	if err != nil {
+		result.EmbeddingStatus = "failed"
+		result.Warnings = append(result.Warnings, fmt.Sprintf("sync embeddings: load saved memories: %v", err))
+		return result, nil
+	}
+	embeddingStatus, embedErr := s.syncMemoryEmbeddings(ctx, entries)
+	result.EmbeddingStatus = embeddingStatus
+	if embedErr != nil {
+		result.Warnings = append(result.Warnings, fmt.Sprintf("sync embeddings: %v", embedErr))
+	}
+	return result, nil
+}
+
 func (s *Service) Memories(ctx context.Context, prefix string) ([]memory.Memory, error) {
-	return s.store.Memories(ctx, s.project.ID, strings.TrimSpace(prefix))
+	return s.MemoriesFiltered(ctx, store.MemoryFilter{Prefix: prefix})
+}
+
+func (s *Service) MemoriesFiltered(ctx context.Context, filter store.MemoryFilter) ([]memory.Memory, error) {
+	return s.store.MemoriesFiltered(ctx, s.project.ID, filter)
 }
 
 func (s *Service) BriefMemories(ctx context.Context, prefix string) ([]BriefMemory, error) {
-	memories, err := s.store.Memories(ctx, s.project.ID, strings.TrimSpace(prefix))
+	return s.BriefMemoriesFiltered(ctx, store.MemoryFilter{Prefix: prefix})
+}
+
+func (s *Service) BriefMemoriesFiltered(ctx context.Context, filter store.MemoryFilter) ([]BriefMemory, error) {
+	limit := filter.Limit
+	filter.Limit = 0
+	memories, err := s.store.MemoriesFiltered(ctx, s.project.ID, filter)
 	if err != nil {
 		return nil, err
 	}
@@ -300,6 +361,9 @@ func (s *Service) BriefMemories(ctx context.Context, prefix string) ([]BriefMemo
 		}
 		return memories[i].Key < memories[j].Key
 	})
+	if limit > 0 && len(memories) > limit {
+		memories = memories[:limit]
+	}
 	items := make([]BriefMemory, len(memories))
 	for index, entry := range memories {
 		source := ""
@@ -348,13 +412,20 @@ func (s *Service) Links(ctx context.Context, key string) ([]memory.Link, error) 
 }
 
 func (s *Service) Get(ctx context.Context, key string) (GetResult, error) {
+	return s.GetWithDepth(ctx, key, DefaultGetDepth)
+}
+
+func (s *Service) GetWithDepth(ctx context.Context, key string, depth int) (GetResult, error) {
 	key = strings.TrimSpace(key)
 	if key == "" {
 		return GetResult{}, errors.New("get memory: key is required")
 	}
+	if depth < DefaultGetDepth || depth > MaximumGetDepth {
+		return GetResult{}, fmt.Errorf("get depth must be between %d and %d", DefaultGetDepth, MaximumGetDepth)
+	}
 	entry, err := s.store.Memory(ctx, s.project.ID, key)
 	if err == nil {
-		return s.buildMemoryGetResult(ctx, entry, nil)
+		return s.buildMemoryGetResult(ctx, entry, nil, depth)
 	}
 	if !errors.Is(err, sql.ErrNoRows) {
 		return GetResult{}, err
@@ -369,12 +440,12 @@ func (s *Service) Get(ctx context.Context, key string) (GetResult, error) {
 		return GetResult{}, fmt.Errorf("get %q: %w", key, sql.ErrNoRows)
 	}
 	if entry, ok := contextGraph.memoryByNode[node.ID]; ok {
-		return s.buildMemoryGetResult(ctx, entry, contextGraph.memoryByKey)
+		return s.buildMemoryGetResult(ctx, entry, contextGraph.memoryByKey, depth)
 	}
 	return GetResult{Node: &node}, nil
 }
 
-func (s *Service) buildMemoryGetResult(ctx context.Context, entry memory.Memory, cached map[string]memory.Memory) (GetResult, error) {
+func (s *Service) buildMemoryGetResult(ctx context.Context, entry memory.Memory, cached map[string]memory.Memory, depth int) (GetResult, error) {
 	links, err := s.store.Links(ctx, s.project.ID, entry.Key)
 	if err != nil {
 		return GetResult{}, err
@@ -405,12 +476,129 @@ func (s *Service) buildMemoryGetResult(ctx context.Context, entry memory.Memory,
 	if lookupErr != nil {
 		return GetResult{}, lookupErr
 	}
+	var lineage []LineageEntry
+	if depth > 1 {
+		lineage, err = s.collectLineage(ctx, entry.Key, depth, loaded)
+		if err != nil {
+			return GetResult{}, err
+		}
+	}
 	return GetResult{
 		Memory:         &entry,
 		Links:          links,
 		Contradictions: logic.Contradictions,
 		SupersededBy:   logic.SupersededBy,
+		Lineage:        lineage,
 	}, nil
+}
+
+func (s *Service) collectLineage(ctx context.Context, rootKey string, maxDepth int, loaded map[string]memory.Memory) ([]LineageEntry, error) {
+	allLinks, err := s.store.Links(ctx, s.project.ID, "")
+	if err != nil {
+		return nil, err
+	}
+	type neighbor struct {
+		key      string
+		relation string
+	}
+	adj := make(map[string][]neighbor)
+	for _, link := range allLinks {
+		adj[link.FromKey] = append(adj[link.FromKey], neighbor{key: link.ToKey, relation: link.Relation})
+		adj[link.ToKey] = append(adj[link.ToKey], neighbor{key: link.FromKey, relation: link.Relation})
+	}
+	for key := range adj {
+		neighbors := adj[key]
+		sort.Slice(neighbors, func(i, j int) bool {
+			if neighbors[i].key != neighbors[j].key {
+				return neighbors[i].key < neighbors[j].key
+			}
+			return neighbors[i].relation < neighbors[j].relation
+		})
+		adj[key] = neighbors
+	}
+
+	type queueItem struct {
+		key   string
+		depth int
+	}
+	type hopRecord struct {
+		key         string
+		depth       int
+		viaRelation string
+		fromKey     string
+	}
+	visited := map[string]bool{rootKey: true}
+	queue := []queueItem{{key: rootKey, depth: 0}}
+	var hops []hopRecord
+	var missingKeys []string
+	for len(queue) > 0 {
+		current := queue[0]
+		queue = queue[1:]
+		if current.depth >= maxDepth {
+			continue
+		}
+		for _, next := range adj[current.key] {
+			if visited[next.key] {
+				continue
+			}
+			visited[next.key] = true
+			nextDepth := current.depth + 1
+			hops = append(hops, hopRecord{
+				key:         next.key,
+				depth:       nextDepth,
+				viaRelation: next.relation,
+				fromKey:     current.key,
+			})
+			if _, ok := loaded[next.key]; !ok {
+				missingKeys = append(missingKeys, next.key)
+			}
+			if nextDepth < maxDepth {
+				queue = append(queue, queueItem{key: next.key, depth: nextDepth})
+			}
+		}
+	}
+	if len(hops) == 0 {
+		return nil, nil
+	}
+	if len(missingKeys) > 0 {
+		fetched, err := s.store.MemoriesByKeys(ctx, s.project.ID, missingKeys)
+		if err != nil {
+			return nil, err
+		}
+		for _, item := range fetched {
+			loaded[item.Key] = item
+		}
+	}
+	lineage := make([]LineageEntry, 0, len(hops))
+	for _, hop := range hops {
+		other, ok := loaded[hop.key]
+		if !ok {
+			continue
+		}
+		source := ""
+		if other.Source != nil {
+			source = *other.Source
+		}
+		lineage = append(lineage, LineageEntry{
+			Key:         other.Key,
+			Kind:        other.Kind,
+			Status:      other.Status,
+			Pinned:      other.Pinned,
+			Depth:       hop.depth,
+			ViaRelation: hop.viaRelation,
+			FromKey:     hop.fromKey,
+			Summary:     summarizeMemory(other, contradictionMaxRunes),
+			Source:      source,
+			UpdatedAt:   other.UpdatedAt,
+		})
+	}
+	sort.Slice(lineage, func(i, j int) bool {
+		if lineage[i].Depth != lineage[j].Depth {
+			return lineage[i].Depth < lineage[j].Depth
+		}
+		return lineage[i].Key < lineage[j].Key
+	})
+	return lineage, nil
 }
 
 func (s *Service) Query(ctx context.Context, query string, limit int) (QueryResult, error) {
@@ -427,30 +615,48 @@ func (s *Service) QueryWithOptions(ctx context.Context, query string, opts Query
 		limit = 20
 	}
 
-	contextGraph, err := s.contextGraph(ctx)
+	memoryOnly := opts.MemoryOnly || opts.VerifiedOnly
+	var (
+		contextGraph contextGraph
+		err          error
+	)
+	if memoryOnly {
+		contextGraph, err = s.memoryContextGraph(ctx)
+	} else {
+		contextGraph, err = s.contextGraph(ctx)
+	}
 	if err != nil {
 		return QueryResult{}, err
 	}
 
 	seedLimit := max(limit, 16)
 	ftsIDs, err := s.store.SearchFTSFiltered(ctx, s.project.ID, query, max(seedLimit*2, 32), store.FTSFilter{
+		MemoryOnly:   memoryOnly,
 		VerifiedOnly: opts.VerifiedOnly,
 	})
 	if err != nil {
 		return QueryResult{}, err
 	}
-	semanticNodes := contextGraph.nodes
-	if opts.VerifiedOnly {
-		semanticNodes = make([]graph.Node, 0, len(contextGraph.nodes))
-		for _, node := range contextGraph.nodes {
-			if contextGraph.isVerifiedMemory(node.ID) {
-				semanticNodes = append(semanticNodes, node)
+	var (
+		semantic  []semanticMatch
+		queryMeta *QueryMeta
+	)
+	if opts.NoEmbed {
+		queryMeta = &QueryMeta{}
+	} else {
+		semanticNodes := contextGraph.nodes
+		if opts.VerifiedOnly {
+			semanticNodes = make([]graph.Node, 0, len(contextGraph.nodes))
+			for _, node := range contextGraph.nodes {
+				if contextGraph.isVerifiedMemory(node.ID) {
+					semanticNodes = append(semanticNodes, node)
+				}
 			}
 		}
-	}
-	semantic, queryMeta, err := s.semanticMatches(ctx, query, semanticNodes, min(limit, 8))
-	if err != nil {
-		return QueryResult{}, err
+		semantic, queryMeta, err = s.semanticMatches(ctx, query, semanticNodes, min(limit, 8))
+		if err != nil {
+			return QueryResult{}, err
+		}
 	}
 	exactIDs := contextGraph.seeds(query, opts.VerifiedOnly)
 	ranked := graph.TypedPPR(contextGraph.nodes, contextGraph.edges, pprSeeds(semantic, exactIDs, ftsIDs, seedLimit))
@@ -531,6 +737,8 @@ func (s *Service) QueryWithOptions(ctx context.Context, query string, opts Query
 			} else {
 				match.Source = ""
 			}
+			match.Node.Content = ""
+			match.Node.MaterialURI = ""
 			logic := analyzeMemoryLogic(entry, linksByKey[entry.Key], opts.VerifiedOnly, lookupMemory)
 			match.Contradictions = logic.Contradictions
 			match.SupersededBy = logic.SupersededBy

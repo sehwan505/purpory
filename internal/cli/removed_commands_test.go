@@ -55,7 +55,6 @@ func TestRemovedFlagsRejected(t *testing.T) {
 	service := openCLIService(t, database, "demo")
 	for _, args := range [][]string{
 		{"remember", "--confirm", "a.b"},
-		{"remember", "--batch", "-"},
 		{"remember", "--batch", "changes.json", "--apply"},
 		{"remember", "--apply", "a.b"},
 		{"remember", "a.b", "--draft"},

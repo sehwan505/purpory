@@ -57,6 +57,9 @@ func deleteMemory(ctx context.Context, database databaseRunner, projectID, key s
 	if err := deleteMemoryLinks(ctx, database, projectID, key); err != nil {
 		return false, err
 	}
+	if _, err := database.ExecContext(ctx, `DELETE FROM memory_versions WHERE project_id = ? AND key = ?`, projectID, key); err != nil {
+		return false, fmt.Errorf("delete memory: versions: %w", err)
+	}
 	if _, err := database.ExecContext(ctx, `DELETE FROM memories WHERE project_id = ? AND key = ?`, projectID, key); err != nil {
 		return false, fmt.Errorf("delete memory: record: %w", err)
 	}
