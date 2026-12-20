@@ -17,10 +17,27 @@ const (
 )
 
 func renderQuery(result product.QueryResult, limit int) string {
+	var warnings []string
+	if result.Meta != nil && (result.Meta.Degraded || len(result.Meta.Warnings) > 0) {
+		if len(result.Meta.Warnings) > 0 {
+			for _, warning := range result.Meta.Warnings {
+				warnings = append(warnings, "warning: "+oneLine(warning))
+			}
+		} else {
+			warnings = append(warnings, "warning: semantic search degraded; fell back to lexical retrieval")
+		}
+	}
 	if len(result.Matches) == 0 {
+		if len(warnings) > 0 {
+			return strings.Join(append(warnings, "No matching memories found."), "\n")
+		}
 		return "No matching memories found."
 	}
-	lines := make([]string, 0, len(result.Matches)*6+2)
+	lines := make([]string, 0, len(warnings)+len(result.Matches)*6+2)
+	if len(warnings) > 0 {
+		lines = append(lines, warnings...)
+		lines = append(lines, "")
+	}
 	for index, match := range result.Matches {
 		if index == limit {
 			break

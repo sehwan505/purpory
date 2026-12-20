@@ -1,8 +1,10 @@
 package project
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -85,7 +87,7 @@ func TestMarkerProjectIDRejectsOversizedAndUnreadableFiles(t *testing.T) {
 	}
 
 	// Unreadable regular marker file must return an error instead of silently falling back.
-	if os.Geteuid() == 0 {
+	if runtime.GOOS == "windows" || os.Geteuid() == 0 {
 		return
 	}
 	unreadableDir := t.TempDir()
@@ -96,5 +98,44 @@ func TestMarkerProjectIDRejectsOversizedAndUnreadableFiles(t *testing.T) {
 	t.Cleanup(func() { _ = os.Chmod(markerPath, 0o600) })
 	if got, err := MarkerProjectID(unreadableDir); err == nil {
 		t.Fatalf("unreadable marker file silently returned %q", got)
+	}
+}
+
+func TestRequestedIDErrorsWhenGetwdFails(t *testing.T) {
+	origGetwd := currentWorkingDir
+	t.Cleanup(func() { currentWorkingDir = origGetwd })
+	currentWorkingDir = func() (string, error) {
+		return "", errors.New("working directory removed")
+	}
+
+	t.Setenv("PURPORY_PROJECT_ID", "")
+	if got, err := RequestedID(""); err == nil {
+		t.Fatalf("RequestedID silently ignored Getwd failure and returned %q", got)
+	}
+	if got, err := RequestedID("explicit"); err != nil || got != "explicit" {
+		t.Fatalf("explicit ID failed when Getwd fails: %q %v", got, err)
+	}
+	t.Setenv("PURPORY_PROJECT_ID", "from-env")
+	if got, err := RequestedID(""); err != nil || got != "from-env" {
+		t.Fatalf("env ID failed when Getwd fails: %q %v", got, err)
+	}
+}
+
+func TestMarkerProjectIDRejectsEmptyAndCommentOnlyFiles(t *testing.T) {
+	cases := map[string]string{
+		"empty":        "",
+		"whitespace":   "   \n\t\r\n  ",
+		"comment-only": "# comment line\n   # indented comment\n\n",
+	}
+	for name, content := range cases {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			if err := os.WriteFile(filepath.Join(dir, ".purpory"), []byte(content), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if got, err := MarkerProjectID(dir); err == nil {
+				t.Fatalf("marker file (%s) silently returned %q instead of error", name, got)
+			}
+		})
 	}
 }

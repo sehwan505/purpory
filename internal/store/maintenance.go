@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"database/sql"
 	"fmt"
 )
 
@@ -23,58 +24,54 @@ func (s *Store) Maintain(ctx context.Context, keep int) (MaintenanceResult, erro
 	if err != nil {
 		return MaintenanceResult{}, err
 	}
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return MaintenanceResult{}, fmt.Errorf("maintain store: begin: %w", err)
-	}
-	defer tx.Rollback()
 	result := MaintenanceResult{BytesBefore: before}
-	remove := func(name, query string, args ...any) (int64, error) {
-		deleted, err := tx.ExecContext(ctx, query, args...)
-		if err != nil {
-			return 0, fmt.Errorf("maintain store: remove %s: %w", name, err)
+	err = s.withWriteTx(ctx, "maintain store", func(conn *sql.Conn) error {
+		remove := func(name, query string, args ...any) (int64, error) {
+			deleted, err := conn.ExecContext(ctx, query, args...)
+			if err != nil {
+				return 0, fmt.Errorf("maintain store: remove %s: %w", name, err)
+			}
+			count, err := deleted.RowsAffected()
+			if err != nil {
+				return 0, fmt.Errorf("maintain store: count %s: %w", name, err)
+			}
+			return count, nil
 		}
-		count, err := deleted.RowsAffected()
+		var err error
+		result.OrphanEmbeddings, err = remove("orphan embeddings", `
+			DELETE FROM embeddings
+			WHERE NOT EXISTS (
+				SELECT 1 FROM nodes
+				WHERE nodes.project_id = embeddings.project_id AND nodes.id = embeddings.node_id
+			)
+		`)
 		if err != nil {
-			return 0, fmt.Errorf("maintain store: count %s: %w", name, err)
+			return err
 		}
-		return count, nil
-	}
-	result.OrphanEmbeddings, err = remove("orphan embeddings", `
-		DELETE FROM embeddings
-		WHERE NOT EXISTS (
-			SELECT 1 FROM nodes
-			WHERE nodes.project_id = embeddings.project_id AND nodes.id = embeddings.node_id
-		)
-	`)
+		result.OrphanFTSEntries, err = remove("orphan fts entries", `
+			DELETE FROM search_fts
+			WHERE NOT EXISTS (
+				SELECT 1 FROM nodes
+				WHERE nodes.project_id = search_fts.project_id AND nodes.id = search_fts.node_id
+			)
+		`)
+		if err != nil {
+			return err
+		}
+		result.PrunedMemoryVersions, err = remove("memory versions", `
+			DELETE FROM memory_versions WHERE id IN (
+				SELECT id FROM (
+					SELECT id,
+						row_number() OVER (PARTITION BY project_id, key ORDER BY id DESC) AS newest,
+						row_number() OVER (PARTITION BY project_id, key ORDER BY id ASC) AS oldest
+					FROM memory_versions
+				) WHERE newest > ? AND oldest > 1
+			)
+		`, keep-1)
+		return err
+	})
 	if err != nil {
 		return MaintenanceResult{}, err
-	}
-	result.OrphanFTSEntries, err = remove("orphan fts entries", `
-		DELETE FROM search_fts
-		WHERE NOT EXISTS (
-			SELECT 1 FROM nodes
-			WHERE nodes.project_id = search_fts.project_id AND nodes.id = search_fts.node_id
-		)
-	`)
-	if err != nil {
-		return MaintenanceResult{}, err
-	}
-	result.PrunedMemoryVersions, err = remove("memory versions", `
-		DELETE FROM memory_versions WHERE id IN (
-			SELECT id FROM (
-				SELECT id,
-					row_number() OVER (PARTITION BY project_id, key ORDER BY id DESC) AS newest,
-					row_number() OVER (PARTITION BY project_id, key ORDER BY id ASC) AS oldest
-				FROM memory_versions
-			) WHERE newest > ? AND oldest > 1
-		)
-	`, keep-1)
-	if err != nil {
-		return MaintenanceResult{}, err
-	}
-	if err := tx.Commit(); err != nil {
-		return MaintenanceResult{}, fmt.Errorf("maintain store: commit: %w", err)
 	}
 	if _, err := s.db.ExecContext(ctx, "VACUUM"); err != nil {
 		return result, fmt.Errorf("maintain store: vacuum: %w", err)

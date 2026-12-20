@@ -13,6 +13,7 @@ import (
 
 	product "github.com/sehwan505/purpory/internal/app"
 	"github.com/sehwan505/purpory/internal/memory"
+	"github.com/sehwan505/purpory/internal/store"
 )
 
 const usage = "usage: purpory [--db PATH] [--project ID] <project|remember|get|link|query|ingest|embed|model|maintenance|version>"
@@ -115,10 +116,10 @@ func runCLI(ctx context.Context, service *product.Service, arguments []string, i
 				return errors.New("remember requires --value or --source when setting --kind")
 			}
 			result, err := service.RememberWithOptions(ctx, flags.Arg(0), "", nil, nil, opts)
-			return writeJSON(output, result, err)
+			return writeRememberResult(output, result, err)
 		}
 		result, err := service.RememberWithOptions(ctx, flags.Arg(0), memory.Kind(*kind), valuePointer, sourcePointer, opts)
-		return writeJSON(output, result, err)
+		return writeRememberResult(output, result, err)
 	case "get":
 		flags := flag.NewFlagSet(command, flag.ContinueOnError)
 		flags.SetOutput(io.Discard)
@@ -405,6 +406,16 @@ func parseFlags(fs *flag.FlagSet, arguments []string) error {
 	reordered := append(flagsOnly, "--")
 	reordered = append(reordered, positional...)
 	return fs.Parse(reordered)
+}
+
+func writeRememberResult(output io.Writer, result store.SaveResult, err error) error {
+	if err != nil && !result.Persisted {
+		return err
+	}
+	if writeErr := writeJSON(output, result, nil); writeErr != nil {
+		return writeErr
+	}
+	return err
 }
 
 func writeJSON(output io.Writer, value any, err error) error {

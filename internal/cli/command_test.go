@@ -13,6 +13,7 @@ import (
 
 	product "github.com/sehwan505/purpory/internal/app"
 	"github.com/sehwan505/purpory/internal/memory"
+	"github.com/sehwan505/purpory/internal/store"
 )
 
 func openCLIService(t *testing.T, database, id string) *product.Service {
@@ -441,5 +442,77 @@ func TestTrustPinBriefAndQueryFilterCLI(t *testing.T) {
 	}
 	if strings.Contains(queryOut, "1. thesis.risk") || strings.Contains(queryOut, "2. thesis.risk") {
 		t.Fatalf("draft memory appeared as top-level match in query --verified: %q", queryOut)
+	}
+}
+
+func TestRememberCLIReturnsPersistedJSONWhenEmbeddingFails(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(response http.ResponseWriter, request *http.Request) {
+		http.Error(response, "embed backend down", http.StatusInternalServerError)
+	}))
+	defer server.Close()
+	t.Setenv("PURPORY_OLLAMA_URL", server.URL)
+
+	database := filepath.Join(t.TempDir(), "remember-cli-partial.db")
+	var output, errorOutput bytes.Buffer
+	if code := Run([]string{"--db", database, "project", "add", "demo"}, strings.NewReader(""), &output, &errorOutput); code != 0 {
+		t.Fatalf("project add failed: %s", errorOutput.String())
+	}
+	output.Reset()
+	errorOutput.Reset()
+	if code := Run([]string{"--db", database, "model", "select", "embedding", "ollama", "broken-embed"}, strings.NewReader(""), &output, &errorOutput); code != 0 {
+		t.Fatalf("model select failed: %s", errorOutput.String())
+	}
+
+	output.Reset()
+	errorOutput.Reset()
+	code := Run([]string{"--db", database, "--project", "demo", "remember", "ops.partial", "--value", "Saved even if embedding fails."}, strings.NewReader(""), &output, &errorOutput)
+	if code != 0 {
+		t.Fatalf("remember CLI returned non-zero code %d: stdout=%q stderr=%q", code, output.String(), errorOutput.String())
+	}
+	var saved store.SaveResult
+	if err := json.Unmarshal(output.Bytes(), &saved); err != nil {
+		t.Fatalf("remember CLI did not output valid SaveResult JSON (%v): stdout=%q", err, output.String())
+	}
+	if !saved.Persisted || saved.Action != "created" || saved.VersionID == 0 || saved.EmbeddingStatus != "failed" || len(saved.Warnings) == 0 {
+		t.Fatalf("unexpected SaveResult JSON on embedding failure: %#v", saved)
+	}
+
+	// Confirm the memory is actually stored in SQLite.
+	output.Reset()
+	errorOutput.Reset()
+	if code := Run([]string{"--db", database, "--project", "demo", "get", "ops.partial"}, strings.NewReader(""), &output, &errorOutput); code != 0 || !strings.Contains(output.String(), "Saved even if embedding fails.") {
+		t.Fatalf("persisted memory missing after partial failure: code=%d stdout=%q stderr=%q", code, output.String(), errorOutput.String())
+	}
+}
+
+func TestQueryCLIRendersDegradedWarningInTextAndJSON(t *testing.T) {
+	ctx := context.Background()
+	service := openCLIService(t, filepath.Join(t.TempDir(), "query-degraded.db"), "demo")
+	val := "Query degradation must surface warning lines."
+	if _, err := service.Remember(ctx, "ops.warning", memory.Note, &val, nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := service.SelectModel(ctx, "embedding", "missing-vectors-embed"); err != nil {
+		t.Fatal(err)
+	}
+
+	var output bytes.Buffer
+	if err := runCLI(ctx, service, []string{"query", "degradation"}, bytes.NewReader(nil), &output); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(output.String(), "warning:") || !strings.Contains(output.String(), "ops.warning") {
+		t.Fatalf("degraded query text output missing warning or match: %q", output.String())
+	}
+
+	output.Reset()
+	if err := runCLI(ctx, service, []string{"query", "--json", "degradation"}, bytes.NewReader(nil), &output); err != nil {
+		t.Fatal(err)
+	}
+	var parsed product.QueryResult
+	if err := json.Unmarshal(output.Bytes(), &parsed); err != nil {
+		t.Fatalf("unmarshal query JSON: %v", err)
+	}
+	if parsed.Meta == nil || !parsed.Meta.VectorRequested || parsed.Meta.VectorUsed || !parsed.Meta.Degraded || len(parsed.Meta.Warnings) == 0 {
+		t.Fatalf("query JSON meta missing degraded telemetry: %#v", parsed.Meta)
 	}
 }

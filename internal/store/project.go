@@ -69,26 +69,25 @@ func (s *Store) Projects(ctx context.Context) ([]project.Project, error) {
 // preserved and become available again if the same ID is re-added later.
 func (s *Store) RemoveProject(ctx context.Context, id string) (bool, error) {
 	id = strings.TrimSpace(id)
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return false, fmt.Errorf("remove project: begin: %w", err)
-	}
-	defer tx.Rollback()
-	result, err := tx.ExecContext(ctx, "UPDATE projects SET registered = 0, updated_at = unixepoch() WHERE id = ? AND registered = 1", id)
-	if err != nil {
-		return false, fmt.Errorf("remove project: %w", err)
-	}
-	changed, err := result.RowsAffected()
-	if err != nil {
-		return false, fmt.Errorf("remove project: result: %w", err)
-	}
-	if changed > 0 {
-		if _, err := tx.ExecContext(ctx, "DELETE FROM settings WHERE key = ? AND value = ?", defaultProjectSetting, id); err != nil {
-			return false, fmt.Errorf("remove project: clear default: %w", err)
+	var changed int64
+	err := s.withWriteTx(ctx, "remove project", func(conn *sql.Conn) error {
+		result, err := conn.ExecContext(ctx, "UPDATE projects SET registered = 0, updated_at = unixepoch() WHERE id = ? AND registered = 1", id)
+		if err != nil {
+			return fmt.Errorf("remove project: %w", err)
 		}
-	}
-	if err := tx.Commit(); err != nil {
-		return false, fmt.Errorf("remove project: commit: %w", err)
+		changed, err = result.RowsAffected()
+		if err != nil {
+			return fmt.Errorf("remove project: result: %w", err)
+		}
+		if changed > 0 {
+			if _, err := conn.ExecContext(ctx, "DELETE FROM settings WHERE key = ? AND value = ?", defaultProjectSetting, id); err != nil {
+				return fmt.Errorf("remove project: clear default: %w", err)
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return false, err
 	}
 	return changed > 0, nil
 }
@@ -129,12 +128,13 @@ func (s *Store) ResolveProject(ctx context.Context, explicitID string) (project.
 	}
 	if defaultID != "" {
 		value, err := s.Project(ctx, defaultID)
-		if err == nil {
-			return value, nil
+		if errors.Is(err, sql.ErrNoRows) {
+			return project.Project{}, fmt.Errorf("default project %q: %w", defaultID, project.ErrNotRegistered)
 		}
-		if !errors.Is(err, sql.ErrNoRows) {
+		if err != nil {
 			return project.Project{}, err
 		}
+		return value, nil
 	}
 	registered, err := s.Projects(ctx)
 	if err != nil {

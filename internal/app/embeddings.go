@@ -90,10 +90,13 @@ func (s *Service) SyncEmbeddings(ctx context.Context, limit int) (EmbeddingSyncR
 	return EmbeddingSyncResult{Provider: selected.Provider, Model: selected.Model, Embedded: embedded, Current: current}, err
 }
 
-func (s *Service) syncNodeEmbeddings(ctx context.Context, nodeIDs []string) error {
+func (s *Service) syncNodeEmbeddings(ctx context.Context, nodeIDs []string) (string, error) {
 	selected, err := s.embeddingModel(ctx)
-	if err != nil || selected.Model == "" || selected.Source == "default" || len(nodeIDs) == 0 {
-		return err
+	if err != nil {
+		return "failed", err
+	}
+	if selected.Model == "" || selected.Source == "default" || len(nodeIDs) == 0 {
+		return "skipped", nil
 	}
 	wanted := map[string]bool{}
 	for _, id := range nodeIDs {
@@ -101,7 +104,7 @@ func (s *Service) syncNodeEmbeddings(ctx context.Context, nodeIDs []string) erro
 	}
 	nodes, _, err := s.store.Graph(ctx, s.project.ID)
 	if err != nil {
-		return err
+		return "failed", err
 	}
 	var candidates []embeddingCandidate
 	for _, candidate := range embeddingCandidates(nodes) {
@@ -109,8 +112,10 @@ func (s *Service) syncNodeEmbeddings(ctx context.Context, nodeIDs []string) erro
 			candidates = append(candidates, candidate)
 		}
 	}
-	_, _, err = s.syncEmbeddingCandidates(ctx, selected, candidates, 0)
-	return err
+	if _, _, err := s.syncEmbeddingCandidates(ctx, selected, candidates, 0); err != nil {
+		return "failed", err
+	}
+	return "synced", nil
 }
 
 func (s *Service) syncEmbeddingCandidates(ctx context.Context, selected ModelSelection, candidates []embeddingCandidate, limit int) (int, int, error) {
@@ -157,26 +162,31 @@ func (s *Service) syncEmbeddingCandidates(ctx context.Context, selected ModelSel
 	return embedded, current, nil
 }
 
-func (s *Service) semanticMatches(ctx context.Context, query string, nodes []graph.Node, limit int) ([]semanticMatch, error) {
-	results, err := s.semanticMatchesBatch(ctx, []string{query}, nodes, limit)
+func (s *Service) semanticMatches(ctx context.Context, query string, nodes []graph.Node, limit int) ([]semanticMatch, *QueryMeta, error) {
+	results, meta, err := s.semanticMatchesBatch(ctx, []string{query}, nodes, limit)
 	if err != nil || len(results) == 0 {
-		return nil, err
+		return nil, meta, err
 	}
-	return results[0], nil
+	return results[0], meta, nil
 }
 
-func (s *Service) semanticMatchesBatch(ctx context.Context, queries []string, nodes []graph.Node, limit int) ([][]semanticMatch, error) {
+func (s *Service) semanticMatchesBatch(ctx context.Context, queries []string, nodes []graph.Node, limit int) ([][]semanticMatch, *QueryMeta, error) {
+	meta := &QueryMeta{}
 	if len(queries) == 0 {
-		return nil, nil
+		return nil, meta, nil
 	}
 	selected, err := s.embeddingModel(ctx)
-	if err != nil || selected.Model == "" || selected.Source == "default" {
-		return make([][]semanticMatch, len(queries)), err
+	if err != nil {
+		return nil, nil, err
 	}
+	if selected.Model == "" || selected.Source == "default" {
+		return make([][]semanticMatch, len(queries)), meta, nil
+	}
+	meta.VectorRequested = true
 	candidates := embeddingCandidates(nodes)
 	existing, err := s.store.Embeddings(ctx, s.project.ID, embeddingIdentity(selected))
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	byID := map[string]embeddingCandidate{}
 	for _, candidate := range candidates {
@@ -189,13 +199,17 @@ func (s *Service) semanticMatchesBatch(ctx context.Context, queries []string, no
 		}
 	}
 	if len(valid) == 0 {
-		return make([][]semanticMatch, len(queries)), nil
+		meta.Degraded = true
+		meta.Warnings = append(meta.Warnings, fmt.Sprintf("semantic search skipped: no current embeddings for %s/%s; fell back to lexical retrieval (run `purpory embed`)", selected.Provider, selected.Model))
+		return make([][]semanticMatch, len(queries)), meta, nil
 	}
 	queryContext, cancel := context.WithTimeout(ctx, semanticQueryTimeout)
 	defer cancel()
 	provider, err := s.embeddingProvider(ctx, selected.Provider)
 	if err != nil {
-		return nil, err
+		meta.Degraded = true
+		meta.Warnings = append(meta.Warnings, fmt.Sprintf("semantic search degraded: initialize %s embedding provider: %v; fell back to lexical retrieval", selected.Provider, err))
+		return make([][]semanticMatch, len(queries)), meta, nil
 	}
 	instructed := make([]string, len(queries))
 	for index, query := range queries {
@@ -203,11 +217,14 @@ func (s *Service) semanticMatchesBatch(ctx context.Context, queries []string, no
 	}
 	vectors, err := provider.Embed(queryContext, selected.Model, instructed, selected.Dimensions)
 	if err != nil {
-		return make([][]semanticMatch, len(queries)), nil // ponytail: dense retrieval is optional; FTS and graph retrieval remain available.
+		meta.Degraded = true
+		meta.Warnings = append(meta.Warnings, fmt.Sprintf("semantic search degraded: embedding request failed: %v; fell back to lexical retrieval", err))
+		return make([][]semanticMatch, len(queries)), meta, nil
 	}
 	if len(vectors) != len(queries) {
-		return nil, fmt.Errorf("semantic matches: provider returned %d vectors for %d queries", len(vectors), len(queries))
+		return nil, nil, fmt.Errorf("semantic matches: provider returned %d vectors for %d queries", len(vectors), len(queries))
 	}
+	meta.VectorUsed = true
 	results := make([][]semanticMatch, len(queries))
 	for queryIndex, queryVector := range vectors {
 		for id, vector := range valid {
@@ -223,7 +240,7 @@ func (s *Service) semanticMatchesBatch(ctx context.Context, queries []string, no
 			results[queryIndex] = results[queryIndex][:limit]
 		}
 	}
-	return results, nil
+	return results, meta, nil
 }
 
 func embeddingIdentity(selected ModelSelection) string {

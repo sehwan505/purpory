@@ -54,6 +54,14 @@ type QueryOptions struct {
 type QueryResult struct {
 	Matches []QueryMatch `json:"matches"`
 	Paths   []string     `json:"paths,omitempty"`
+	Meta    *QueryMeta   `json:"meta,omitempty"`
+}
+
+type QueryMeta struct {
+	VectorRequested bool     `json:"vectorRequested"`
+	VectorUsed      bool     `json:"vectorUsed"`
+	Degraded        bool     `json:"degraded"`
+	Warnings        []string `json:"warnings,omitempty"`
 }
 
 type QueryMatch struct {
@@ -238,7 +246,13 @@ func (s *Service) RememberWithOptions(ctx context.Context, key string, kind memo
 		saveOpts.Status = memory.StatusVerified
 	}
 	if value == nil && source == nil && (saveOpts.PinSet || saveOpts.StatusSet) {
-		return s.store.UpdateMemoryMetadata(ctx, s.project.ID, key, saveOpts)
+		result, err := s.store.UpdateMemoryMetadata(ctx, s.project.ID, key, saveOpts)
+		if err != nil {
+			return store.SaveResult{}, err
+		}
+		result.Persisted = true
+		result.EmbeddingStatus = "skipped"
+		return result, nil
 	}
 	entry, err := memory.New(s.project.ID, key, kind, value, source)
 	if err != nil {
@@ -248,14 +262,18 @@ func (s *Service) RememberWithOptions(ctx context.Context, key string, kind memo
 	if err != nil {
 		return store.SaveResult{}, err
 	}
-	if err := s.syncNodeEmbeddings(ctx, []string{memoryNodeID(entry)}); err != nil {
-		return result, err
+	result.Persisted = true
+	embeddingStatus, embedErr := s.syncNodeEmbeddings(ctx, []string{memoryNodeID(entry)})
+	result.EmbeddingStatus = embeddingStatus
+	if embedErr != nil {
+		result.Warnings = append(result.Warnings, fmt.Sprintf("sync embeddings: %v", embedErr))
 	}
-	similar, err := s.findSimilarKeys(ctx, entry)
-	if err != nil {
-		return result, err
+	similar, similarErr := s.findSimilarKeys(ctx, entry)
+	if similarErr != nil {
+		result.Warnings = append(result.Warnings, fmt.Sprintf("find similar keys: %v", similarErr))
+	} else {
+		result.SimilarKeys = similar
 	}
-	result.SimilarKeys = similar
 	return result, nil
 }
 
@@ -430,7 +448,7 @@ func (s *Service) QueryWithOptions(ctx context.Context, query string, opts Query
 			}
 		}
 	}
-	semantic, err := s.semanticMatches(ctx, query, semanticNodes, min(limit, 8))
+	semantic, queryMeta, err := s.semanticMatches(ctx, query, semanticNodes, min(limit, 8))
 	if err != nil {
 		return QueryResult{}, err
 	}
@@ -540,7 +558,11 @@ func (s *Service) QueryWithOptions(ctx context.Context, query string, opts Query
 	for index, item := range scored {
 		matches[index] = item.match
 	}
-	return QueryResult{Matches: matches, Paths: contextGraph.branches(query, limit, opts.VerifiedOnly)}, nil
+	return QueryResult{
+		Matches: matches,
+		Paths:   contextGraph.branches(query, limit, opts.VerifiedOnly),
+		Meta:    queryMeta,
+	}, nil
 }
 
 // Ingest optionally scans a local directory or file into the project's observed

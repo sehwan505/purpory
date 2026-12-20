@@ -60,18 +60,16 @@ func (s *Store) SaveMemory(ctx context.Context, value memory.Memory) (SaveResult
 }
 
 func (s *Store) SaveMemoryWithOptions(ctx context.Context, value memory.Memory, opts SaveOptions) (SaveResult, error) {
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return SaveResult{}, fmt.Errorf("save memory: begin: %w", err)
-	}
-	defer tx.Rollback()
-	result, err := saveMemory(ctx, tx, value, opts)
+	var result SaveResult
+	err := s.withWriteTx(ctx, "save memory", func(conn *sql.Conn) error {
+		var err error
+		result, err = saveMemory(ctx, conn, value, opts)
+		return err
+	})
 	if err != nil {
 		return SaveResult{}, err
 	}
-	if err := tx.Commit(); err != nil {
-		return SaveResult{}, fmt.Errorf("save memory: commit: %w", err)
-	}
+	result.Persisted = true
 	return result, nil
 }
 
@@ -90,47 +88,48 @@ func (s *Store) UpdateMemoryMetadata(ctx context.Context, projectID, key string,
 		}
 		opts.Status = status
 	}
-	tx, err := s.db.BeginTx(ctx, nil)
+	var result SaveResult
+	err = s.withWriteTx(ctx, "update memory", func(conn *sql.Conn) error {
+		var pinnedInt int
+		var statusRaw string
+		err := conn.QueryRowContext(ctx,
+			"SELECT pinned, status FROM memories WHERE project_id = ? AND key = ?",
+			projectID, key,
+		).Scan(&pinnedInt, &statusRaw)
+		if errors.Is(err, sql.ErrNoRows) {
+			return fmt.Errorf("load memory %q: %w", key, sql.ErrNoRows)
+		}
+		if err != nil {
+			return fmt.Errorf("update memory: load current: %w", err)
+		}
+		currentPinned := pinnedInt != 0
+		currentStatus := memory.Status(statusRaw)
+		if blocksPinnedMutation(currentPinned, currentStatus, opts, false) {
+			return pinnedMemoryError{key: key}
+		}
+		nextPinned := currentPinned
+		if opts.PinSet {
+			nextPinned = opts.Pinned
+		}
+		nextStatus := currentStatus
+		if opts.StatusSet {
+			nextStatus = opts.Status
+		}
+		confirming := opts.StatusSet && opts.Status == memory.StatusVerified
+		if nextPinned == currentPinned && nextStatus == currentStatus && !confirming {
+			result = SaveResult{Action: "unchanged", Persisted: true}
+			return nil
+		}
+		if err := updateMemoryMetadataRow(ctx, conn, projectID, key, nextPinned, nextStatus, confirming); err != nil {
+			return fmt.Errorf("update memory: %w", err)
+		}
+		result = SaveResult{Action: "updated", Persisted: true}
+		return nil
+	})
 	if err != nil {
-		return SaveResult{}, fmt.Errorf("update memory: begin: %w", err)
+		return SaveResult{}, err
 	}
-	defer tx.Rollback()
-	var pinnedInt int
-	var statusRaw string
-	err = tx.QueryRowContext(ctx,
-		"SELECT pinned, status FROM memories WHERE project_id = ? AND key = ?",
-		projectID, key,
-	).Scan(&pinnedInt, &statusRaw)
-	if errors.Is(err, sql.ErrNoRows) {
-		return SaveResult{}, fmt.Errorf("load memory %q: %w", key, sql.ErrNoRows)
-	}
-	if err != nil {
-		return SaveResult{}, fmt.Errorf("update memory: load current: %w", err)
-	}
-	currentPinned := pinnedInt != 0
-	currentStatus := memory.Status(statusRaw)
-	if blocksPinnedMutation(currentPinned, currentStatus, opts, false) {
-		return SaveResult{}, pinnedMemoryError{key: key}
-	}
-	nextPinned := currentPinned
-	if opts.PinSet {
-		nextPinned = opts.Pinned
-	}
-	nextStatus := currentStatus
-	if opts.StatusSet {
-		nextStatus = opts.Status
-	}
-	confirming := opts.StatusSet && opts.Status == memory.StatusVerified
-	if nextPinned == currentPinned && nextStatus == currentStatus && !confirming {
-		return SaveResult{Action: "unchanged"}, nil
-	}
-	if err := updateMemoryMetadataRow(ctx, tx, projectID, key, nextPinned, nextStatus, confirming); err != nil {
-		return SaveResult{}, fmt.Errorf("update memory: %w", err)
-	}
-	if err := tx.Commit(); err != nil {
-		return SaveResult{}, fmt.Errorf("update memory: commit: %w", err)
-	}
-	return SaveResult{Action: "updated"}, nil
+	return result, nil
 }
 
 type databaseRunner interface {

@@ -19,19 +19,16 @@ func (s *Store) DeleteMemoryWithForce(ctx context.Context, projectID, key string
 	if err != nil {
 		return false, err
 	}
-	tx, err := s.db.BeginTx(ctx, nil)
+	var deleted bool
+	err = s.withWriteTx(ctx, "delete memory", func(conn *sql.Conn) error {
+		var err error
+		deleted, err = deleteMemory(ctx, conn, projectID, key, force)
+		return err
+	})
 	if err != nil {
-		return false, fmt.Errorf("delete memory: begin: %w", err)
+		return false, err
 	}
-	defer tx.Rollback()
-	deleted, err := deleteMemory(ctx, tx, projectID, key, force)
-	if err != nil || !deleted {
-		return deleted, err
-	}
-	if err := tx.Commit(); err != nil {
-		return false, fmt.Errorf("delete memory: commit: %w", err)
-	}
-	return true, nil
+	return deleted, nil
 }
 
 func deleteMemory(ctx context.Context, database databaseRunner, projectID, key string, force bool) (bool, error) {
